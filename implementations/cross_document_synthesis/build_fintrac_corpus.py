@@ -122,7 +122,7 @@ def main() -> int:
     elif manifest is None:
         print("No manifest yet: rerun with --pin to create fintrac/manifest.json.")
 
-    questions = fintrac.load_questions(QUESTIONS, snapshot.passages)
+    questions = fintrac.load_questions(QUESTIONS, snapshot)
     known = {p.slug for p in snapshot.publications}
     unknown = sorted({d for q in questions for d in q.documents} - known)
     if unknown:

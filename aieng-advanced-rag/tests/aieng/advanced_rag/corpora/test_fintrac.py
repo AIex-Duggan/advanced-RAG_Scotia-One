@@ -9,7 +9,6 @@ import hashlib
 import json
 
 import pytest
-from aieng.advanced_rag.corpora.musique import Passage
 
 from aieng.advanced_rag.corpora import fintrac
 
@@ -538,17 +537,21 @@ def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
 def test_questions_resolve_anchors_to_passages(tmp_path):
     snap = _snapshot(tmp_path)
     path = _question_file(
-        tmp_path, [("operation/demo", "led by the  Example Credit Union")]
+        tmp_path, [("operation/demo", "led by the  Example Credit Union")]
     )
-    questions = fintrac.load_questions(path, snap.passages)
+    questions = fintrac.load_questions(path, snap)
     answerable = questions[0]
     holder = next(p for p in snap.passages if "Example Credit Union" in p.text)
     assert answerable.supporting_ids == (holder.passage_id,)
+    [(slug, start, end)] = answerable.evidence_spans
+    text = snap.documents[slug].text
+    assert text[start:end] == "led by the Example Credit Union"
     assert questions[1].supporting_ids == () and not questions[1].is_answerable
+    assert questions[1].evidence_spans == ()
     assert [
-        q.question_id for q in fintrac.load_questions(path, snap.passages, split="test")
+        q.question_id for q in fintrac.load_questions(path, snap, split="test")
     ] == ["fintrac::t-1"]
-    assert len(fintrac.load_questions(path, snap.passages, include_null=False)) == 1
+    assert len(fintrac.load_questions(path, snap, include_null=False)) == 1
 
 
 def test_unresolved_anchor_names_the_question(tmp_path):
@@ -557,16 +560,65 @@ def test_unresolved_anchor_names_the_question(tmp_path):
         tmp_path, [("operation/demo", "text that is not on the page")]
     )
     with pytest.raises(ValueError, match="fintrac::t-1"):
-        fintrac.load_questions(path, snap.passages)
+        fintrac.load_questions(path, snap)
+    missing_doc = _question_file(tmp_path, [("bulletins/absent", "anything")])
+    with pytest.raises(ValueError, match="bulletins/absent"):
+        fintrac.load_questions(missing_doc, snap)
 
 
-def test_anchor_across_a_sentence_split_returns_both_passages():
-    passages = [
-        Passage("fintrac::d::000", "t", "First part ends here."),
-        Passage("fintrac::d::001", "t", "Second part starts here."),
-    ]
-    assert fintrac.resolve_anchor("ends here. second part", passages) == [
-        "fintrac::d::000",
-        "fintrac::d::001",
-    ]
-    assert fintrac.resolve_anchor("absent", passages) == []
+# B5: gold is a character span in layer 2, mapped to whichever chunks overlap it.
+
+
+def test_normalize_with_offsets_matches_normalize():
+    tricky = "  Le \u201cﬁnancement\u201d\u00a0\u2013 TD’s\n\nRÉSEAU  "
+    for text in (tricky, fintrac.document_text(*fintrac.extract_sections(PAGE))):
+        folded, where = fintrac.normalize_with_offsets(text)
+        assert folded == fintrac.normalize(text)
+        assert len(where) == len(folded) and where == sorted(where)
+
+
+def test_find_anchor_maps_a_normalized_match_back_to_the_text():
+    document = fintrac.layout_document(
+        "T",
+        [
+            fintrac.Section(
+                "Overview", ("The \u201cTD\u2019s\u201d  role", "ends here.")
+            )
+        ],
+    )
+    span = fintrac.find_anchor('"td\'s" role ends', document)
+    assert span is not None
+    start, end = span
+    assert document.text[start:end] == "\u201cTD\u2019s\u201d  role\nends"
+    assert fintrac.find_anchor("not there", document) is None
+
+
+def test_gold_follows_the_chunk_config_including_a_straddling_anchor(tmp_path):
+    snap = _snapshot(tmp_path)
+    # The anchor runs from the end of one line into the next, so it crosses
+    # a chunk boundary whenever the two lines land in different passages.
+    anchor = "supported by FINTRAC. Launched in 2029"
+    path = _question_file(tmp_path, [("operation/demo", anchor)])
+
+    def gold(config):
+        chunked = fintrac.rechunk(snap, config)
+        [question, _] = fintrac.load_questions(path, chunked)
+        return chunked, question
+
+    whole, q_whole = gold(fintrac.DEFAULT_CHUNKS)
+    split, q_split = gold(fintrac.ChunkConfig(80))
+    # Same evidence span under both configs: gold does not depend on chunking.
+    assert q_whole.evidence_spans == q_split.evidence_spans
+    assert len(q_whole.supporting_ids) == 1
+    assert len(q_split.supporting_ids) == 2
+    texts = [p.text for p in split.passages if p.passage_id in q_split.supporting_ids]
+    assert texts[0].endswith("supported by FINTRAC.")
+    assert texts[1].startswith("Launched in 2029")
+
+
+def test_overlapping_chunks_both_hold_an_anchor_in_the_repeat(tmp_path):
+    snap = fintrac.rechunk(_snapshot(tmp_path), fintrac.ChunkConfig(110, 60))
+    path = _question_file(tmp_path, [("operation/demo", "Pear structuring")])
+    [question, _] = fintrac.load_questions(path, snap)
+    holders = [p.passage_id for p in snap.passages if "Pear structuring" in p.text]
+    assert len(holders) == 2 and question.supporting_ids == tuple(holders)

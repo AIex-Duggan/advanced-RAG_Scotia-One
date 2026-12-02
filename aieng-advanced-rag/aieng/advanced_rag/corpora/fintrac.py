@@ -134,7 +134,7 @@ class Section:
 
 @dataclass(frozen=True)
 class FintracQuestion:
-    """A committed question with passage-level supports resolved at load time."""
+    """A committed question, its evidence spans and gold passages resolved on load."""
 
     question_id: str
     question: str
@@ -144,6 +144,10 @@ class FintracQuestion:
     split: str
     documents: tuple[str, ...]
     supporting_ids: tuple[str, ...]
+    #: ``(slug, start, end)`` of each evidence anchor in its layer 2 text: the
+    #: gold itself, independent of chunking. ``supporting_ids`` are the
+    #: passages of the loaded chunk config that overlap these spans.
+    evidence_spans: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def is_answerable(self) -> bool:
@@ -1064,38 +1068,84 @@ def stage_snapshot(
 # ---------------------------------------------------------------------------
 
 
-def resolve_anchor(anchor: str, passages: Sequence[Passage]) -> list[str]:
-    """Return the passage IDs holding the first occurrence of ``anchor``.
+def _fold(char: str) -> str:
+    char = unicodedata.normalize("NFKC", char)
+    char = re.sub("[‘’‛′]", "'", char)
+    char = re.sub("[“”]", '"', char)
+    return re.sub("[‐-―−]", "-", char).lower()
 
-    One passage normally; two when a sentence-level split put the anchor across
-    a passage boundary. Empty when the anchor is not in the document.
+
+def normalize_with_offsets(text: str) -> tuple[str, list[int]]:
+    """Return :func:`normalize` of ``text`` and, per output character, its source index.
+
+    Folding works one character at a time, so a match found in the normalized
+    text maps back to a span of ``text``. Whitespace runs become one space
+    pointing at the run's first character.
+    """
+    out: list[str] = []
+    where: list[int] = []
+    for i, char in enumerate(text):
+        for folded in _fold(char):
+            if folded.isspace():
+                if out and out[-1] != " ":
+                    out.append(" ")
+                    where.append(i)
+            else:
+                out.append(folded)
+                where.append(i)
+    if out and out[-1] == " ":
+        out.pop()
+        where.pop()
+    return "".join(out), where
+
+
+def find_anchor(anchor: str, document: ExtractedDocument) -> tuple[int, int] | None:
+    """Return the ``(start, end)`` of the first occurrence of ``anchor`` in layer 2.
+
+    Matching is on :func:`normalize`d text, so case, typographic quotes and
+    dashes, and line breaks do not matter. None when the anchor is absent.
     """
     needle = normalize(anchor)
-    for p in passages:
-        if needle in normalize(p.text):
-            return [p.passage_id]
-    for a, b in zip(passages, passages[1:]):
-        if needle in normalize(f"{a.text} {b.text}"):
-            return [a.passage_id, b.passage_id]
-    return []
+    folded, where = normalize_with_offsets(document.text)
+    at = folded.find(needle) if needle else -1
+    if at == -1:
+        return None
+    return where[at], where[at + len(needle) - 1] + 1
+
+
+def gold_passages(snapshot: Snapshot, slug: str, span: tuple[int, int]) -> list[str]:
+    """Return the IDs of the passages of ``slug`` whose span overlaps ``span``.
+
+    With overlapping chunk configs an anchor can sit wholly inside two
+    passages; both are returned.
+    """
+    start, end = span
+    prefix = f"fintrac::{slug}::"
+    return [
+        p.passage_id
+        for p in snapshot.passages
+        if p.passage_id.startswith(prefix)
+        and snapshot.spans[p.passage_id][0] < end
+        and start < snapshot.spans[p.passage_id][1]
+    ]
 
 
 def load_questions(
     path: Path,
-    passages: Sequence[Passage],
+    snapshot: Snapshot,
     *,
     split: str | None = None,
     include_null: bool = True,
 ) -> list[FintracQuestion]:
-    """Resolve the committed question file against extracted passages.
+    """Resolve the committed question file against a snapshot's layer 2 text.
 
-    Every evidence anchor must resolve inside its named document; unresolved
-    anchors raise with the question IDs so a changed page is caught at load.
+    Each evidence anchor is located as a character span in its document's
+    extracted text (:func:`find_anchor`); the gold passages are the ones under
+    ``snapshot.chunks`` that overlap the span (:func:`gold_passages`), so gold
+    follows any chunk config. Unresolved anchors raise with the question IDs so
+    a changed page is caught at load.
     """
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    by_doc: dict[str, list[Passage]] = {}
-    for p in passages:
-        by_doc.setdefault(p.passage_id.split("::")[1], []).append(p)
     questions, missing = [], []
     for row in payload["questions"]:
         if split is not None and row["split"] != split:
@@ -1103,13 +1153,16 @@ def load_questions(
         if not include_null and not row["answers"]:
             continue
         supports: list[str] = []
+        spans: list[tuple[str, int, int]] = []
         for evidence in row["evidence"]:
-            found = resolve_anchor(
-                evidence["anchor"], by_doc.get(evidence["document"], [])
-            )
-            if not found:
-                missing.append(f"{row['id']} -> {evidence['document']}")
-            supports.extend(found)
+            slug = evidence["document"]
+            document = snapshot.documents.get(slug)
+            span = find_anchor(evidence["anchor"], document) if document else None
+            if span is None:
+                missing.append(f"{row['id']} -> {slug}")
+                continue
+            spans.append((slug, *span))
+            supports.extend(gold_passages(snapshot, slug, span))
         if bool(row["answers"]) != bool(row["evidence"]):
             raise ValueError(
                 f"{row['id']}: answerable questions need evidence and nulls need none"
@@ -1124,6 +1177,7 @@ def load_questions(
                 split=row["split"],
                 documents=tuple(row["documents"]),
                 supporting_ids=tuple(dict.fromkeys(supports)),
+                evidence_spans=tuple(spans),
             )
         )
     if missing:

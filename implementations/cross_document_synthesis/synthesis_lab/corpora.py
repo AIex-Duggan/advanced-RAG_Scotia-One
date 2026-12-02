@@ -150,7 +150,7 @@ def load_fintrac(
     fintrac.check_against_manifest(snap, manifest, allow_drift=allow_drift)
     questions_path = FINTRAC_DIR / "questions.json"
     split = FINTRAC_SPLITS[name]
-    records = fintrac.load_questions(questions_path, snap.passages, split=split, include_null=False)
+    records = fintrac.load_questions(questions_path, snap, split=split, include_null=False)
     return Corpus(
         name,
         tuple(snap.passages),
