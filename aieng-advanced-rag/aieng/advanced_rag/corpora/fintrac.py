@@ -10,9 +10,11 @@ Rights boundary. The pages are Crown copyright under the Government of Canada
 terms (https://www.canada.ca/en/transparency/terms.html): non-commercial
 reproduction is permitted with attribution and a link to the source, and
 commercial redistribution needs written permission. Article text is therefore
-never committed. :func:`build_snapshot` fetches the pages into the local corpus
-cache; the repository holds only a manifest of per-document digests and the
-questions, whose evidence is a short locator phrase per supporting document.
+never committed. :func:`fetch_raw` saves the index and page HTML into the local
+corpus cache (one immutable directory per fetch) and :func:`snapshot_from_raw`
+extracts passages from those files offline; the repository holds only a
+manifest of per-document digests and the questions, whose evidence is a short
+locator phrase per supporting document.
 
 The pages are live and change without notice, so there is no immutable source
 URL to pin. The manifest pins the *extracted text* of each page instead: a
@@ -143,6 +145,9 @@ class Snapshot:
     publications: list[Publication]
     passages: list[Passage]
     digests: dict[str, str] = field(default_factory=dict)
+    #: Name of the raw fetch directory (under ``raw/`` beside the snapshot)
+    #: this was extracted from; None for snapshots built before raw HTML was kept.
+    raw_fetch: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -401,37 +406,140 @@ def _download(url: str, *, timeout: float = 60.0) -> bytes:
     return payload
 
 
+#: Files inside one raw fetch directory.
+RAW_RECORD = "raw.json"
+RAW_INDEX = "index.json"
+RAW_PAGES = "pages"
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _stamp(iso: str) -> str:
+    return f"{datetime.fromisoformat(iso).astimezone(timezone.utc):%Y%m%dT%H%M%SZ}"
+
+
+def raw_root(snapshot: Path) -> Path:
+    """Return the directory holding raw fetches for the snapshot at ``snapshot``."""
+    return snapshot.parent / "raw"
+
+
+def raw_page_path(raw_dir: Path, slug: str) -> Path:
+    """Where one page's HTML is stored inside a raw fetch directory."""
+    return raw_dir / RAW_PAGES / f"{slug}.html"
+
+
+def fetch_raw(
+    root: Path,
+    *,
+    download: Callable[[str], bytes] = _download,
+    delay_seconds: float = 1.0,
+    slugs: Iterable[str] | None = None,
+) -> Path:
+    """Download the index and every listed page into a new raw fetch directory.
+
+    The directory is ``root/<UTC time>`` and holds the index bytes, one HTML
+    file per page, and ``raw.json`` recording each file's URL, SHA-256 and
+    fetch time. It is written under a ``.partial`` name and renamed only once
+    complete, and never modified afterwards, so a later fetch cannot overwrite
+    the raw input of an earlier snapshot. ``delay_seconds`` spaces requests
+    out; the site is a government service.
+    """
+    started = _now()
+    final = root / _stamp(started)
+    n = 1
+    while final.exists():
+        final = root / f"{_stamp(started)}-{n}"
+        n += 1
+    partial = final.with_name(final.name + ".partial")
+    partial.mkdir(parents=True)
+
+    index_bytes = download(INDEX_URL)
+    (partial / RAW_INDEX).write_bytes(index_bytes)
+    publications = parse_index(index_bytes)
+    if slugs is not None:
+        wanted = set(slugs)
+        publications = [p for p in publications if p.slug in wanted]
+    pages = []
+    for i, publication in enumerate(publications):
+        if i and delay_seconds:
+            time.sleep(delay_seconds)
+        html = download(publication.url)
+        fetched = _now()
+        target = raw_page_path(partial, publication.slug)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(html)
+        pages.append(
+            {
+                "slug": publication.slug,
+                "url": publication.url,
+                "sha256": _sha256(html),
+                "bytes": len(html),
+                "fetched_at": fetched,
+            }
+        )
+    record = {
+        "fetched_at": started,
+        "index_url": INDEX_URL,
+        "index_sha256": _sha256(index_bytes),
+        "pages": pages,
+    }
+    (partial / RAW_RECORD).write_text(json.dumps(record, indent=1) + "\n")
+    partial.rename(final)
+    return final
+
+
+def snapshot_from_raw(raw_dir: Path) -> Snapshot:
+    """Extract and chunk a raw fetch directory without network access.
+
+    Raises
+    ------
+    ValueError
+        When a stored file is missing or its SHA-256 differs from
+        ``raw.json``: the raw input is damaged and must not be extracted.
+    """
+    raw_dir = Path(raw_dir)
+    record = json.loads((raw_dir / RAW_RECORD).read_text())
+    index_bytes = (raw_dir / RAW_INDEX).read_bytes()
+    if _sha256(index_bytes) != record["index_sha256"]:
+        raise ValueError(f"{raw_dir / RAW_INDEX} does not match its recorded SHA-256")
+    by_slug = {p.slug: p for p in parse_index(index_bytes)}
+    publications: list[Publication] = []
+    passages: list[Passage] = []
+    digests: dict[str, str] = {}
+    for page in record["pages"]:
+        path = raw_page_path(raw_dir, page["slug"])
+        if not path.exists():
+            raise ValueError(f"raw page missing: {path}")
+        html = path.read_bytes()
+        if _sha256(html) != page["sha256"]:
+            raise ValueError(f"{path} does not match its recorded SHA-256")
+        publication = by_slug[page["slug"]]
+        page_title, sections = extract_sections(html.decode("utf-8", errors="replace"))
+        chunked = chunk_sections(publication, page_title, sections)
+        digests[publication.slug] = document_digest(chunked)
+        publications.append(publication)
+        passages.extend(chunked)
+    return Snapshot(record["fetched_at"], publications, passages, digests, raw_dir.name)
+
+
 def build_snapshot(
+    root: Path,
     *,
     download: Callable[[str], bytes] = _download,
     delay_seconds: float = 1.0,
     slugs: Iterable[str] | None = None,
 ) -> Snapshot:
-    """Fetch the index and every listed page, returning extracted passages.
-
-    ``delay_seconds`` spaces requests out; the site is a government service.
-    """
-    publications = parse_index(download(INDEX_URL))
-    if slugs is not None:
-        wanted = set(slugs)
-        publications = [p for p in publications if p.slug in wanted]
-    passages: list[Passage] = []
-    digests: dict[str, str] = {}
-    for i, publication in enumerate(publications):
-        if i and delay_seconds:
-            time.sleep(delay_seconds)
-        page_title, sections = extract_sections(
-            download(publication.url).decode("utf-8", errors="replace")
-        )
-        chunked = chunk_sections(publication, page_title, sections)
-        digests[publication.slug] = document_digest(chunked)
-        passages.extend(chunked)
-    return Snapshot(
-        datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        publications,
-        passages,
-        digests,
+    """Fetch the site into a new raw directory under ``root``, then extract it."""
+    raw_dir = fetch_raw(
+        root, download=download, delay_seconds=delay_seconds, slugs=slugs
     )
+    return snapshot_from_raw(raw_dir)
 
 
 def snapshot_path(dest: Path | None = None) -> Path:
@@ -450,6 +558,7 @@ def write_snapshot(snapshot: Snapshot, path: Path) -> None:
         "publications": [asdict(p) for p in snapshot.publications],
         "passages": [asdict(p) for p in snapshot.passages],
         "digests": snapshot.digests,
+        "raw_fetch": snapshot.raw_fetch,
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -466,7 +575,13 @@ def read_snapshot(path: Path) -> Snapshot:
         for p in payload["publications"]
     ]
     passages = [Passage(**p) for p in payload["passages"]]
-    return Snapshot(payload["fetched_at"], publications, passages, payload["digests"])
+    return Snapshot(
+        payload["fetched_at"],
+        publications,
+        passages,
+        payload["digests"],
+        payload.get("raw_fetch"),
+    )
 
 
 def manifest_from(snapshot: Snapshot) -> dict[str, Any]:

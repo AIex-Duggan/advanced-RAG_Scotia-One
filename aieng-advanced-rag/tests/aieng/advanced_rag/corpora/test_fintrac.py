@@ -4,6 +4,7 @@ Fixtures imitate the Web Experience Toolkit markup the live pages use, with
 invented text, so the tests need no network and carry no publication content.
 """
 
+import hashlib
 import json
 
 import pytest
@@ -137,19 +138,26 @@ def test_normalize_folds_typography():
     )
 
 
-def _snapshot() -> fintrac.Snapshot:
-    pages = {fintrac.INDEX_URL: INDEX, _publication().url: PAGE.encode()}
+def _pages(page: str = PAGE) -> dict[str, bytes]:
+    return {fintrac.INDEX_URL: INDEX, _publication().url: page.encode()}
+
+
+def _snapshot(tmp_path) -> fintrac.Snapshot:
     return fintrac.build_snapshot(
-        download=pages.__getitem__, delay_seconds=0, slugs={"operation/demo"}
+        tmp_path / "raw",
+        download=_pages().__getitem__,
+        delay_seconds=0,
+        slugs={"operation/demo"},
     )
 
 
 def test_snapshot_round_trip_and_manifest(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     path = tmp_path / "snapshot.json"
     fintrac.write_snapshot(snap, path)
     again = fintrac.read_snapshot(path)
     assert again.passages == snap.passages and again.digests == snap.digests
+    assert again.raw_fetch == snap.raw_fetch is not None
     manifest = fintrac.manifest_from(snap)
     assert manifest["documents"][0]["passages"] == len(snap.passages)
     # The manifest is committed, so it must carry no article text.
@@ -157,8 +165,8 @@ def test_snapshot_round_trip_and_manifest(tmp_path):
     assert fintrac.check_against_manifest(snap, manifest) == []
 
 
-def test_manifest_drift_is_refused_unless_allowed():
-    snap = _snapshot()
+def test_manifest_drift_is_refused_unless_allowed(tmp_path):
+    snap = _snapshot(tmp_path)
     manifest = fintrac.manifest_from(snap)
     manifest["documents"][0]["text_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="changed"):
@@ -178,7 +186,7 @@ def _drifted(snap: fintrac.Snapshot) -> fintrac.Snapshot:
 
 
 def test_drifted_fetch_leaves_the_cached_snapshot_intact(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     manifest = fintrac.manifest_from(snap)
     path = tmp_path / "snapshot.json"
     fintrac.write_snapshot(snap, path)
@@ -190,24 +198,24 @@ def test_drifted_fetch_leaves_the_cached_snapshot_intact(tmp_path):
     assert path.read_bytes() == before
     assert staged.path == tmp_path / "snapshot.drift-20261203T093000Z.json"
     assert fintrac.read_snapshot(staged.path).digests["operation/demo"] == "f" * 64
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
+    assert sorted(p.name for p in tmp_path.glob("*.json")) == [
         "snapshot.drift-20261203T093000Z.json",
         "snapshot.json",
     ]
 
 
 def test_matching_fetch_replaces_the_cache(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     path = tmp_path / "snapshot.json"
     path.write_text("stale")
     staged = fintrac.stage_snapshot(snap, path, fintrac.manifest_from(snap))
     assert staged.accepted and staged.path == path and staged.drift == []
     assert fintrac.read_snapshot(path).digests == snap.digests
-    assert [p.name for p in tmp_path.iterdir()] == ["snapshot.json"]
+    assert [p.name for p in tmp_path.glob("*.json")] == ["snapshot.json"]
 
 
 def test_pin_or_first_build_accepts_any_fetch(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     manifest = fintrac.manifest_from(snap)
     path = tmp_path / "snapshot.json"
     assert fintrac.stage_snapshot(_drifted(snap), path, manifest, pin=True).accepted
@@ -215,7 +223,7 @@ def test_pin_or_first_build_accepts_any_fetch(tmp_path):
 
 
 def test_parser_mismatch_keeps_the_fetch_and_the_cache(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     manifest = {**fintrac.manifest_from(snap), "parser_version": "old"}
     path = tmp_path / "snapshot.json"
     path.write_text("pinned")
@@ -223,6 +231,56 @@ def test_parser_mismatch_keeps_the_fetch_and_the_cache(tmp_path):
         fintrac.stage_snapshot(snap, path, manifest)
     assert path.read_text() == "pinned"
     assert fintrac.drift_path(path, snap.fetched_at).exists()
+
+
+def test_raw_fetch_saves_each_page_with_hash_and_time(tmp_path):
+    snap = _snapshot(tmp_path)
+    raw_dir = tmp_path / "raw" / snap.raw_fetch
+    record = json.loads((raw_dir / fintrac.RAW_RECORD).read_text())
+    assert (raw_dir / fintrac.RAW_INDEX).read_bytes() == INDEX
+    [page] = record["pages"]
+    stored = fintrac.raw_page_path(raw_dir, "operation/demo").read_bytes()
+    assert stored == PAGE.encode()
+    assert page["sha256"] == hashlib.sha256(stored).hexdigest()
+    assert page["url"] == _publication().url and page["fetched_at"]
+    assert not list((tmp_path / "raw").glob("*.partial"))
+
+
+def test_extraction_runs_offline_from_raw_files(tmp_path, monkeypatch):
+    snap = _snapshot(tmp_path)
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("snapshot_from_raw touched the network")
+
+    monkeypatch.setattr(fintrac.urllib.request, "urlopen", no_network)
+    raw_dir = tmp_path / "raw" / snap.raw_fetch
+    again = fintrac.snapshot_from_raw(raw_dir)
+    assert again.passages == snap.passages and again.digests == snap.digests
+    assert again.fetched_at == snap.fetched_at and again.raw_fetch == raw_dir.name
+
+
+def test_tampered_raw_file_is_refused(tmp_path):
+    snap = _snapshot(tmp_path)
+    raw_dir = tmp_path / "raw" / snap.raw_fetch
+    fintrac.raw_page_path(raw_dir, "operation/demo").write_bytes(b"<html></html>")
+    with pytest.raises(ValueError, match="SHA-256"):
+        fintrac.snapshot_from_raw(raw_dir)
+
+
+def test_a_new_fetch_never_touches_an_earlier_raw_fetch(tmp_path):
+    first = _snapshot(tmp_path)
+    first_dir = tmp_path / "raw" / first.raw_fetch
+    before = {p: p.read_bytes() for p in first_dir.rglob("*") if p.is_file()}
+    edited = PAGE.replace("three provinces", "four provinces")
+    second = fintrac.build_snapshot(
+        tmp_path / "raw",
+        download=_pages(edited).__getitem__,
+        delay_seconds=0,
+        slugs={"operation/demo"},
+    )
+    assert second.raw_fetch != first.raw_fetch
+    assert {p: p.read_bytes() for p in first_dir.rglob("*") if p.is_file()} == before
+    assert second.digests != first.digests
 
 
 def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
@@ -254,7 +312,7 @@ def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
 
 
 def test_questions_resolve_anchors_to_passages(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     path = _question_file(
         tmp_path, [("operation/demo", "led by the  Example Credit Union")]
     )
@@ -270,7 +328,7 @@ def test_questions_resolve_anchors_to_passages(tmp_path):
 
 
 def test_unresolved_anchor_names_the_question(tmp_path):
-    snap = _snapshot()
+    snap = _snapshot(tmp_path)
     path = _question_file(
         tmp_path, [("operation/demo", "text that is not on the page")]
     )

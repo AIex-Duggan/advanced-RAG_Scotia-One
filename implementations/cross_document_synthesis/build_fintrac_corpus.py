@@ -19,6 +19,13 @@ Later builds verify the fetched text against the committed manifest::
     $ python implementations/cross_document_synthesis/build_fintrac_corpus.py
 
 ``--offline`` re-checks an existing snapshot without network access.
+
+Each live fetch keeps the raw index and page HTML in ``raw/<UTC time>/`` beside
+the snapshot. ``--reextract`` rebuilds the snapshot from the raw fetch it was
+made from, without network access. Use it after changing the extraction code::
+
+    $ python implementations/cross_document_synthesis/build_fintrac_corpus.py \
+        --reextract
 """
 
 from __future__ import annotations
@@ -37,11 +44,36 @@ MANIFEST = HERE / "fintrac" / "manifest.json"
 QUESTIONS = HERE / "fintrac" / "questions.json"
 
 
+def _extract(args: argparse.Namespace, path: Path) -> fintrac.Snapshot | None:
+    """Fetch live into a new raw directory, or re-extract a saved one offline."""
+    if args.reextract is None:
+        snapshot = fintrac.build_snapshot(fintrac.raw_root(path), delay_seconds=args.delay)
+        print(f"Saved raw HTML to {fintrac.raw_root(path) / str(snapshot.raw_fetch)}", flush=True)
+        return snapshot
+    if args.reextract:
+        raw_dir = Path(args.reextract)
+    else:
+        current = fintrac.read_snapshot(path).raw_fetch
+        if current is None:
+            print(f"{path} predates saved raw HTML; run a live fetch first.", file=sys.stderr)
+            return None
+        raw_dir = fintrac.raw_root(path) / current
+    print(f"Re-extracting {raw_dir} offline.", flush=True)
+    return fintrac.snapshot_from_raw(raw_dir)
+
+
 def main() -> int:
     """Build or re-check the snapshot, optionally re-pin, and resolve questions."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pin", action="store_true", help="Write fintrac/manifest.json from this snapshot")
     parser.add_argument("--offline", action="store_true", help="Re-check the cached snapshot without fetching")
+    parser.add_argument(
+        "--reextract",
+        nargs="?",
+        const="",
+        metavar="RAW_DIR",
+        help="Re-extract offline from saved raw HTML (default: the raw fetch the cached snapshot came from)",
+    )
     parser.add_argument("--allow-drift", action="store_true", help="Report, rather than refuse, changed pages")
     parser.add_argument("--snapshot", type=Path, help="Snapshot path (default: the shared corpus cache)")
     parser.add_argument("--delay", type=float, default=1.0, help="Seconds between page requests")
@@ -55,7 +87,9 @@ def main() -> int:
             drift = fintrac.check_against_manifest(snapshot, manifest, allow_drift=args.allow_drift)
             print("Matches the pinned manifest." if not drift else f"Changed since pinning: {', '.join(drift)}")
     else:
-        snapshot = fintrac.build_snapshot(delay_seconds=args.delay)
+        snapshot = _extract(args, path)
+        if snapshot is None:
+            return 1
         staged = fintrac.stage_snapshot(snapshot, path, manifest, pin=args.pin)
         if staged.accepted:
             print(f"Wrote {len(snapshot.passages)} passages from {len(snapshot.publications)} publications to {path}")
