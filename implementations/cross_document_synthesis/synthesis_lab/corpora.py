@@ -40,6 +40,12 @@ class Question:
     category: str
     original_id: str = ""
     wording: str = "original"
+    #: ``(document, start, end)`` of each piece of gold evidence in the
+    #: corpus's extracted text. Empty for corpora with passage-level gold only.
+    evidence_spans: tuple[tuple[str, int, int], ...] = ()
+    #: ``(passage_id, document, start, end)`` for the passages of the evidence
+    #: documents, so retrieval can be scored as span coverage.
+    passage_spans: tuple[tuple[str, str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -154,7 +160,7 @@ def load_fintrac(
     return Corpus(
         name,
         tuple(snap.passages),
-        tuple(Question(q.question_id, q.question, q.answers, q.supporting_ids, q.category) for q in records),
+        tuple(_fintrac_question(q, snap) for q in records),
         {
             "revision": f"{manifest['extraction_version']}+{snap.chunks.key}@{manifest['fetched_at']}",
             "questions_sha256": fintrac.questions_sha256(questions_path),
@@ -164,6 +170,25 @@ def load_fintrac(
             "split": split or "all",
             "licence": fintrac.FINTRAC_LICENCE.name,
         },
+    )
+
+
+def _fintrac_question(q: Any, snap: Any) -> Question:
+    """Carry a FINTRAC question's evidence spans and its documents' passage spans."""
+    documents = {slug for slug, _, _ in q.evidence_spans}
+    passage_spans = tuple(
+        (p.passage_id, slug, *snap.spans[p.passage_id])
+        for p in snap.passages
+        if (slug := p.passage_id.split("::")[1]) in documents
+    )
+    return Question(
+        q.question_id,
+        q.question,
+        q.answers,
+        q.supporting_ids,
+        q.category,
+        evidence_spans=q.evidence_spans,
+        passage_spans=passage_spans,
     )
 
 

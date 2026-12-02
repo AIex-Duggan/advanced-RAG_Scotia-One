@@ -327,3 +327,50 @@ def test_recorded_subset_preserves_parent_identity_and_does_not_fill_full_grid(t
     assert result["corrective_cohort"]["full_corpus_coverage"] is False
     assert result["corrective_cohort"]["reports"][0]["scores"]["overall"]["questions"] == 1
     assert all(c["status"] == "pending" for c in result["grid"] if c["method"] == "corrective")
+
+
+# D0b: retrieval scored as evidence-span coverage.
+
+
+def _span_question(evidence, passages):
+    return Question(
+        "q", "Q?", ("a",), tuple(pid for pid, *_ in passages), "single-doc",
+        evidence_spans=tuple(evidence), passage_spans=tuple(passages),
+    )  # fmt: skip
+
+
+def test_span_coverage_unions_passages_and_averages_evidence():
+    from synthesis_lab.evaluation import span_coverage  # noqa: PLC0415
+
+    passages = [("p1", "d", 0, 15), ("p2", "d", 12, 30), ("p3", "e", 0, 50), ("p4", "d", 40, 60)]
+    question = _span_question([("d", 10, 20), ("e", 0, 10)], passages)
+    assert span_coverage(question, ["p1", "p2", "p3"]) == (1.0, 1.0)
+    assert span_coverage(question, ["p1"]) == (0.25, 0.0)  # half of one span, none of the other
+    assert span_coverage(question, ["p1", "p1", "p3"]) == (0.75, 0.0)
+    assert span_coverage(question, ["p4", "unknown"]) == (0.0, 0.0)
+
+
+def test_coverage_does_not_penalise_an_anchor_held_by_two_overlapping_passages():
+    # With overlapping chunks, both passages contain the whole anchor, so both
+    # are gold; retrieving either one is enough evidence.
+    question = _span_question([("d", 100, 120)], [("p1", "d", 0, 130), ("p2", "d", 90, 300)])
+    row = {"question_id": "q", "answer": "a", "abstained": False, "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
+    metrics = summarize([question], [row])["overall"]["metrics"]
+    assert metrics["generation_recall"] == 0.5 and metrics["generation_all_supports"] == 0.0
+    assert metrics["generation_span_coverage"] == 1.0
+    assert metrics["generation_all_spans_covered"] == 1.0
+    assert metrics["span_coverage_at_5"] == 1.0
+
+
+def test_coverage_is_only_reported_where_spans_exist():
+    question = Question("q", "Q?", ("a",), ("p1",), "single-doc")
+    row = {"question_id": "q", "answer": "a", "abstained": False, "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
+    metrics = summarize([question], [row])["overall"]["metrics"]
+    assert "generation_span_coverage" not in metrics and "span_coverage_at_5" not in metrics
+
+
+def test_failed_rows_get_no_coverage():
+    question = _span_question([("d", 0, 10)], [("p1", "d", 0, 10)])
+    row = {"question_id": "q", "failure": "timeout", "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
+    metrics = summarize([question], [row])["overall"]["metrics"]
+    assert metrics["generation_span_coverage"] == 0.0 and metrics["span_coverage_at_5"] == 0.0

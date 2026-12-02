@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from statistics import mean
 from typing import Any
 
@@ -11,6 +11,28 @@ import numpy as np
 from aieng.advanced_rag.evaluation.multihop import exact_match, token_f1
 
 from .corpora import Question
+
+
+def span_coverage(question: Question, passage_ids: Iterable[str]) -> tuple[float, float]:
+    """Return how much of the question's evidence the passages cover.
+
+    The first value is the mean, over evidence spans, of the share of each
+    span's characters inside the union of the passages' spans; the second is
+    1.0 when every evidence span is covered completely. Unlike passage recall,
+    an anchor held by two overlapping passages counts once: either covers it.
+    """
+    by_id = {pid: (doc, start, end) for pid, doc, start, end in question.passage_spans}
+    held = [by_id[pid] for pid in dict.fromkeys(passage_ids) if pid in by_id]
+    shares = []
+    for doc, start, end in question.evidence_spans:
+        pieces = sorted((max(s, start), min(e, end)) for d, s, e in held if d == doc and s < end and start < e)
+        covered, reach = 0, start
+        for s, e in pieces:
+            if e > reach:
+                covered += e - max(s, reach)
+                reach = e
+        shares.append(covered / (end - start))
+    return mean(shares), float(all(share == 1.0 for share in shares))
 
 
 def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, float]:
@@ -47,6 +69,16 @@ def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, flo
         found = set(ranked[:k])
         result[f"recall_at_{k}"] = len(gold & found) / len(gold)
         result[f"all_supports_at_{k}"] = float(gold <= found)
+    if question.evidence_spans:
+        # Decision 8: retrieval is scored as evidence-span coverage of the text
+        # sent to generation; chunk configs are compared on this only.
+        coverage, complete = span_coverage(question, generation)
+        result["generation_span_coverage"] = coverage
+        result["generation_all_spans_covered"] = complete
+        for k in (5, 10, 20):
+            coverage, complete = span_coverage(question, ranked[:k])
+            result[f"span_coverage_at_{k}"] = coverage
+            result[f"all_spans_covered_at_{k}"] = complete
     return result
 
 
@@ -111,7 +143,10 @@ def paired_comparison(
         "interval": "paired cluster percentile 95%",
         "differences": {},
     }
-    for key in ("exact_match", "token_f1", "recall_at_5", "generation_all_supports"):
+    keys = ["exact_match", "token_f1", "recall_at_5", "generation_all_supports"]
+    if all(q.evidence_spans for q in questions):
+        keys += ["generation_span_coverage", "generation_all_spans_covered"]
+    for key in keys:
         differences = np.asarray(
             [
                 mean(

@@ -93,6 +93,11 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     loaded = corpora.load_fintrac("fintrac-test", snapshot=tmp_path / "snapshot.json")
     assert [q.question_id for q in loaded.questions] == ["fintrac::a"]
     assert loaded.questions[0].supporting_ids == ("fintrac::operation/demo::000",)
+    # D0b: benchmark questions carry the gold spans and their documents' passage spans.
+    [(doc, start, end)] = loaded.questions[0].evidence_spans
+    text = fintrac.read_snapshot(tmp_path / "snapshot.json").documents[doc].text
+    assert fintrac.normalize(text[start:end]) == "project pomme"
+    assert [s[:2] for s in loaded.questions[0].passage_spans] == [("fintrac::operation/demo::000", doc)]
     assert loaded.provenance["split"] == "test"
     everything = corpora.load_fintrac("fintrac", snapshot=tmp_path / "snapshot.json")
     assert {q.question_id for q in everything.questions} == {"fintrac::a", "fintrac::b"}
