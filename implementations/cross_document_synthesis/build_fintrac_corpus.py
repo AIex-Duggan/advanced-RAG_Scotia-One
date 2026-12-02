@@ -58,7 +58,7 @@ def _extract(args: argparse.Namespace, path: Path) -> fintrac.Snapshot | None:
     if args.reextract:
         raw_dir = Path(args.reextract)
     else:
-        current = fintrac.read_snapshot(path).raw_fetch
+        current = fintrac.read_raw_fetch(path)
         if current is None:
             print(f"{path} predates saved raw HTML; run a live fetch first.", file=sys.stderr)
             return None

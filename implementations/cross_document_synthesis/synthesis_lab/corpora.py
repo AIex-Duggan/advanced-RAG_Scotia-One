@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aieng.advanced_rag.corpora.musique import (
     MUSIQUE_CORPUS,
@@ -23,6 +23,10 @@ from aieng.advanced_rag.corpora.natural_questions import (
     fetch_nq,
     load_nq,
 )
+
+
+if TYPE_CHECKING:
+    from aieng.advanced_rag.corpora.fintrac import ChunkConfig
 
 
 @dataclass(frozen=True)
@@ -107,8 +111,18 @@ FINTRAC_SPLITS = {"fintrac": None, "fintrac-train": "train", "fintrac-test": "te
 FINTRAC_DIR = Path(__file__).resolve().parents[1] / "fintrac"
 
 
-def load_fintrac(name: str, *, snapshot: Path | None = None, allow_drift: bool = False) -> Corpus:
+def load_fintrac(
+    name: str,
+    *,
+    snapshot: Path | None = None,
+    allow_drift: bool = False,
+    chunks: ChunkConfig | None = None,
+) -> Corpus:
     """Load the cached FINTRAC snapshot and resolve the committed questions.
+
+    ``chunks`` picks the passage size and overlap (default 1,500 characters, no
+    overlap). Every config is cut from the same extracted text, so configs
+    differ only in their passages, and ``corpus_sha256`` tells them apart.
 
     The snapshot holds article text and stays in the local corpus cache; build it
     with ``build_fintrac_corpus.py``. Null questions are excluded here because
@@ -125,7 +139,7 @@ def load_fintrac(name: str, *, snapshot: Path | None = None, allow_drift: bool =
         )
     if not manifest_path.exists():
         raise ValueError("fintrac/manifest.json is missing; pin a snapshot with build_fintrac_corpus.py --pin")
-    snap = fintrac.read_snapshot(path)
+    snap = fintrac.read_snapshot(path, chunks or fintrac.DEFAULT_CHUNKS)
     manifest = json.loads(manifest_path.read_text())
     fintrac.check_against_manifest(snap, manifest, allow_drift=allow_drift)
     questions_path = FINTRAC_DIR / "questions.json"

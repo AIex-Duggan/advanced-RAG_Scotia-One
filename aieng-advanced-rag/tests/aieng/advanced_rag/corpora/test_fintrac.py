@@ -380,6 +380,113 @@ def test_added_or_missing_publications_are_drift(tmp_path):
     assert check.drift == ["operation/demo"]
 
 
+# B1: chunking is a dial applied to layer 2 text.
+
+
+def test_layout_records_where_every_line_sits_in_the_text():
+    title, sections = fintrac.extract_sections(PAGE)
+    document = fintrac.layout_document(title, sections)
+    assert document.text == fintrac.document_text(title, sections)
+    for section, laid_out in zip(sections, document.sections):
+        assert [document.text[s:e] for s, e in laid_out.lines] == list(section.lines)
+
+
+def test_every_passage_maps_to_its_span_in_the_text(tmp_path):
+    snap = _snapshot(tmp_path)
+    for config in (
+        fintrac.ChunkConfig(),
+        fintrac.ChunkConfig(30),
+        fintrac.ChunkConfig(80, 40),
+    ):
+        chunked = fintrac.rechunk(snap, config)
+        text = chunked.documents["operation/demo"].text
+        for p in chunked.passages:
+            start, end = chunked.spans[p.passage_id]
+            # Sentence pieces of one long line are joined by "\n" in the passage
+            # but by " " in the text, so compare with whitespace folded.
+            assert fintrac.normalize(p.text) == fintrac.normalize(text[start:end])
+
+
+def test_two_chunk_configs_from_the_same_raw_html(tmp_path):
+    snap = _snapshot(tmp_path)
+    small = fintrac.rechunk(snap, fintrac.ChunkConfig(110))
+    overlapping = fintrac.rechunk(snap, fintrac.ChunkConfig(110, 60))
+    for chunked in (small, overlapping):
+        assert chunked.documents == snap.documents
+        assert chunked.text_digests == snap.text_digests
+        assert chunked.raw_fetch == snap.raw_fetch
+    assert len(small.passages) > len(snap.passages)
+    assert len(overlapping.passages) > len(small.passages)
+    assert len({fintrac.corpus_digest(c) for c in (snap, small, overlapping)}) == 3
+    assert all(len(p.text) <= 110 for p in small.passages + overlapping.passages)
+
+
+def _boundaries(snap):
+    """Consecutive passage pairs inside one section, as document spans."""
+    ps = snap.passages
+    return [
+        (snap.spans[a.passage_id], snap.spans[b.passage_id])
+        for a, b in zip(ps, ps[1:])
+        if a.title == b.title
+    ]
+
+
+def test_overlap_is_characters_aligned_to_words_at_every_boundary(tmp_path):
+    snap = fintrac.rechunk(_snapshot(tmp_path), fintrac.ChunkConfig(110, 30))
+    text = snap.documents["operation/demo"].text
+    boundaries = _boundaries(snap)
+    assert boundaries
+    for (a_start, a_end), (b_start, _) in boundaries:
+        repeated = a_end - b_start
+        assert 0 < repeated <= 30  # every boundary repeats something
+        assert a_start < b_start and text[b_start - 1].isspace()  # whole word
+    assert all(len(p.text) <= 110 for p in snap.passages)
+
+
+def test_tail_moves_a_cut_word_forward():
+    text = "alpha beta gamma delta"
+    assert fintrac._tail(text, [(0, len(text))], 9) == [(17, 22)]  # "delta"
+    assert fintrac._tail(text, [(0, len(text))], 11) == [(11, 22)]  # "gamma delta"
+    assert fintrac._tail(text, [(0, 5), (6, 10)], 10) == [(0, 5), (6, 10)]
+    assert fintrac._tail("supercalifragilistic", [(0, 20)], 5) == []
+    assert fintrac._tail(text, [(0, len(text))], 0) == []
+
+
+def test_overlap_still_covers_every_line(tmp_path):
+    snap = fintrac.rechunk(_snapshot(tmp_path), fintrac.ChunkConfig(110, 60))
+    covered = sorted(snap.spans.values())
+    for section in snap.documents["operation/demo"].sections:
+        for start, end in section.lines:
+            assert any(s <= start and end <= e for s, e in covered)
+
+
+def test_chunk_config_rejects_impossible_values():
+    with pytest.raises(ValueError):
+        fintrac.ChunkConfig(0)
+    with pytest.raises(ValueError):
+        fintrac.ChunkConfig(100, 100)
+    assert fintrac.ChunkConfig(800, 100).label == "c800-o100"
+
+
+def test_snapshot_file_stores_text_and_reads_any_config(tmp_path):
+    snap = _snapshot(tmp_path)
+    path = tmp_path / "snapshot.json"
+    fintrac.write_snapshot(snap, path)
+    payload = json.loads(path.read_text())
+    assert "passages" not in payload and payload["documents"]
+    again = fintrac.read_snapshot(path, fintrac.ChunkConfig(80))
+    assert again.passages == fintrac.rechunk(snap, fintrac.ChunkConfig(80)).passages
+    assert again.chunks == fintrac.ChunkConfig(80)
+
+
+def test_old_snapshot_layout_asks_for_reextract(tmp_path):
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps({"parser_version": "fintrac-html-v1", "raw_fetch": "x"}))
+    with pytest.raises(ValueError, match="--reextract"):
+        fintrac.read_snapshot(path)
+    assert fintrac.read_raw_fetch(path) == "x"
+
+
 def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
     path = tmp_path / "q.json"
     rows = [

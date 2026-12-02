@@ -24,6 +24,7 @@ opts into drift, and question evidence that no longer resolves is an error.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -146,9 +147,79 @@ class FintracQuestion:
         return bool(self.answers)
 
 
+@dataclass(frozen=True)
+class ChunkConfig:
+    """How layer 2 text is cut into passages (layer 3).
+
+    Attributes
+    ----------
+    max_chars : int
+        Longest passage, in characters. Lines are packed up to this length;
+        a longer line is first split at sentence boundaries.
+    overlap : int
+        Characters a passage repeats from the end of the previous passage in
+        the same section, moved forward to start on a whole word, so the
+        repeat is at most this long. 0 means passages do not overlap.
+    """
+
+    max_chars: int = MAX_PASSAGE_CHARS
+    overlap: int = 0
+
+    def __post_init__(self) -> None:
+        """Reject sizes that cannot make progress."""
+        if self.max_chars <= 0:
+            raise ValueError("max_chars must be positive")
+        if not 0 <= self.overlap < self.max_chars:
+            raise ValueError("overlap must be at least 0 and less than max_chars")
+
+    @property
+    def label(self) -> str:
+        """Short name for paths and provenance, such as ``c1500-o0``."""
+        return f"c{self.max_chars}-o{self.overlap}"
+
+
+#: The chunking every committed result so far used.
+DEFAULT_CHUNKS = ChunkConfig()
+
+
+@dataclass(frozen=True)
+class TextSection:
+    """One section of a layer 2 document, as character offsets into its text.
+
+    Attributes
+    ----------
+    heading : str
+        The ``<h2>`` heading, or "Overview" for text before the first one.
+    lines : tuple of (int, int)
+        ``(start, end)`` of each extracted line in :attr:`ExtractedDocument.text`.
+    """
+
+    heading: str
+    lines: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class ExtractedDocument:
+    """Layer 2: one page's extracted text, with its section and line layout.
+
+    ``text`` is :func:`document_text`; its SHA-256 is the page's
+    ``text_sha256``. Chunking reads only this, never the HTML, so any
+    :class:`ChunkConfig` can be applied to the same extraction, and every
+    passage maps back to a character span of ``text``.
+    """
+
+    title: str
+    text: str
+    sections: tuple[TextSection, ...]
+
+
 @dataclass
 class Snapshot:
-    """Extracted publications and passages from one fetch of the live site."""
+    """One fetch of the live site: raw references, layer 2 text, and passages.
+
+    ``passages``, ``digests`` and ``spans`` are layer 3 for ``chunks``; use
+    :func:`rechunk` for another :class:`ChunkConfig` of the same extraction.
+    """
 
     fetched_at: str
     publications: list[Publication]
@@ -164,6 +235,12 @@ class Snapshot:
     #: :data:`EXTRACTION_VERSION` that produced ``text_digests``; None when the
     #: snapshot predates layer 2 hashes.
     extraction_version: str | None = None
+    #: Layer 2 text by slug. Passages are derived from it with ``chunks``.
+    documents: dict[str, ExtractedDocument] = field(default_factory=dict)
+    #: Layer 3: ``(start, end)`` of each passage in its document's text.
+    spans: dict[str, tuple[int, int]] = field(default_factory=dict)
+    #: The chunking that produced ``passages``, ``digests`` and ``spans``.
+    chunks: ChunkConfig = DEFAULT_CHUNKS
 
 
 # ---------------------------------------------------------------------------
@@ -340,20 +417,33 @@ def extract_sections(html: str) -> tuple[str, list[Section]]:
     return title, sections
 
 
-def document_text(page_title: str, sections: Sequence[Section]) -> str:
-    """Return a page's extracted text as one string: layer 2, before chunking.
+def layout_document(page_title: str, sections: Sequence[Section]) -> ExtractedDocument:
+    """Lay out extracted sections as one text, recording each line's offsets.
 
     The page title is the first line. Each section follows after a blank line,
     headed by ``## <heading>`` except the untitled "Overview" section, with one
-    extracted line per line. Its SHA-256 is the page's ``text_sha256``; changing
-    this layout changes every hash, so it requires an :data:`EXTRACTION_VERSION`
-    bump.
+    extracted line per line. Changing this layout changes every
+    ``text_sha256``, so it requires an :data:`EXTRACTION_VERSION` bump.
     """
-    blocks = [page_title]
+    text = page_title
+    laid_out: list[TextSection] = []
     for section in sections:
-        head = [] if section.heading == "Overview" else [f"## {section.heading}"]
-        blocks.append("\n".join([*head, *section.lines]))
-    return "\n\n".join(blocks) + "\n"
+        text += "\n\n"
+        if section.heading != "Overview":
+            text += f"## {section.heading}\n"
+        spans = []
+        for i, line in enumerate(section.lines):
+            if i:
+                text += "\n"
+            spans.append((len(text), len(text) + len(line)))
+            text += line
+        laid_out.append(TextSection(section.heading, tuple(spans)))
+    return ExtractedDocument(page_title, text + "\n", tuple(laid_out))
+
+
+def document_text(page_title: str, sections: Sequence[Section]) -> str:
+    """Return a page's extracted text as one string: layer 2, before chunking."""
+    return layout_document(page_title, sections).text
 
 
 def _split_long(line: str, limit: int) -> list[str]:
@@ -371,6 +461,94 @@ def _split_long(line: str, limit: int) -> list[str]:
     return pieces
 
 
+def _pieces(
+    document: ExtractedDocument, section: TextSection, limit: int
+) -> list[tuple[int, int]]:
+    """Return the offsets of each line, or of each sentence piece of a long line."""
+    spans = []
+    for start, end in section.lines:
+        line = document.text[start:end]
+        cursor = 0
+        for piece in _split_long(line, limit):
+            at = line.index(piece, cursor)
+            spans.append((start + at, start + at + len(piece)))
+            cursor = at + len(piece)
+    return spans
+
+
+def _tail(
+    text: str, spans: list[tuple[int, int]], budget: int
+) -> list[tuple[int, int]]:
+    """Return the end of ``spans`` as spans, at most ``budget`` characters joined.
+
+    The first returned span may start inside a line; it is moved forward to
+    the next word so a passage never opens on half a word.
+    """
+    out: list[tuple[int, int]] = []
+    for start, end in reversed(spans):
+        room = budget - sum(e - s for s, e in out) - len(out)
+        if room <= 0:
+            break
+        if end - start <= room:
+            out.insert(0, (start, end))
+            continue
+        cut = end - room
+        if not text[cut - 1].isspace():
+            space = text.find(" ", cut, end)
+            if space == -1:
+                break
+            cut = space
+        while cut < end and text[cut].isspace():
+            cut += 1
+        if cut < end:
+            out.insert(0, (cut, end))
+        break
+    return out
+
+
+def chunk_document(
+    publication: Publication,
+    document: ExtractedDocument,
+    config: ChunkConfig = DEFAULT_CHUNKS,
+) -> list[tuple[Passage, tuple[int, int]]]:
+    """Cut one layer 2 document into passages, each with its span in the text.
+
+    Lines (or sentence pieces of over-long lines) are packed into passages of
+    at most ``config.max_chars`` characters, never across a section boundary;
+    a single sentence longer than that stays whole. With ``config.overlap``,
+    every passage after the first in a section starts with the last
+    ``overlap`` characters of the previous one, beginning at a word boundary
+    (fewer when the next line leaves no room under ``max_chars``). Passage IDs are
+    ``fintrac::<slug>::<nnn>`` in page order; the title carries the page title
+    and section heading so a passage read alone keeps its context. The span is
+    ``(start, end)`` in ``document.text``, from the first to the last
+    character it covers.
+    """
+    out: list[tuple[Passage, tuple[int, int]]] = []
+
+    def size(lines: list[tuple[int, int]]) -> int:
+        return sum(e - s + 1 for s, e in lines)
+
+    def emit(heading: str, lines: list[tuple[int, int]]) -> None:
+        texts = [document.text[s:e] for s, e in lines]
+        passage = _passage(publication, document.title, heading, texts, len(out))
+        out.append((passage, (lines[0][0], lines[-1][1])))
+
+    limit = config.max_chars
+    for section in document.sections:
+        current: list[tuple[int, int]] = []
+        for piece in _pieces(document, section, limit):
+            if current and size(current) + piece[1] - piece[0] > limit:
+                emit(section.heading, current)
+                # Room left for the repeat once this piece and its separator fit.
+                budget = min(config.overlap, limit - (piece[1] - piece[0]) - 1)
+                current = _tail(document.text, current, budget)
+            current.append(piece)
+        if current:
+            emit(section.heading, current)
+    return out
+
+
 def chunk_sections(
     publication: Publication,
     page_title: str,
@@ -378,31 +556,9 @@ def chunk_sections(
     *,
     limit: int = MAX_PASSAGE_CHARS,
 ) -> list[Passage]:
-    """Split sections into passages of at most ``limit`` characters at line boundaries.
-
-    Passage IDs are ``fintrac::<slug>::<nnn>`` in page order. The title carries
-    the page title and section heading so a passage read alone keeps its context.
-    """
-    passages: list[Passage] = []
-    for section in sections:
-        lines = [piece for line in section.lines for piece in _split_long(line, limit)]
-        current: list[str] = []
-        for line in lines:
-            if current and sum(len(x) + 1 for x in current) + len(line) > limit:
-                passages.append(
-                    _passage(
-                        publication, page_title, section.heading, current, len(passages)
-                    )
-                )
-                current = []
-            current.append(line)
-        if current:
-            passages.append(
-                _passage(
-                    publication, page_title, section.heading, current, len(passages)
-                )
-            )
-    return passages
+    """Split sections into passages of at most ``limit`` characters, no overlap."""
+    document = layout_document(page_title, sections)
+    return [p for p, _ in chunk_document(publication, document, ChunkConfig(limit))]
 
 
 def _passage(
@@ -526,8 +682,8 @@ def fetch_raw(
     return final
 
 
-def snapshot_from_raw(raw_dir: Path) -> Snapshot:
-    """Extract and chunk a raw fetch directory without network access.
+def snapshot_from_raw(raw_dir: Path, chunks: ChunkConfig = DEFAULT_CHUNKS) -> Snapshot:
+    """Extract a raw fetch directory without network access, then chunk it.
 
     Raises
     ------
@@ -542,10 +698,8 @@ def snapshot_from_raw(raw_dir: Path) -> Snapshot:
         raise ValueError(f"{raw_dir / RAW_INDEX} does not match its recorded SHA-256")
     by_slug = {p.slug: p for p in parse_index(index_bytes)}
     publications: list[Publication] = []
-    passages: list[Passage] = []
-    digests: dict[str, str] = {}
     raw_digests: dict[str, str] = {}
-    text_digests: dict[str, str] = {}
+    documents: dict[str, ExtractedDocument] = {}
     for page in record["pages"]:
         path = raw_page_path(raw_dir, page["slug"])
         if not path.exists():
@@ -555,22 +709,46 @@ def snapshot_from_raw(raw_dir: Path) -> Snapshot:
             raise ValueError(f"{path} does not match its recorded SHA-256")
         publication = by_slug[page["slug"]]
         page_title, sections = extract_sections(html.decode("utf-8", errors="replace"))
-        chunked = chunk_sections(publication, page_title, sections)
-        digests[publication.slug] = document_digest(chunked)
+        documents[publication.slug] = layout_document(page_title, sections)
         raw_digests[publication.slug] = page["sha256"]
-        text = document_text(page_title, sections)
-        text_digests[publication.slug] = _sha256(text.encode())
         publications.append(publication)
-        passages.extend(chunked)
-    return Snapshot(
+    snapshot = Snapshot(
         record["fetched_at"],
         publications,
-        passages,
-        digests,
-        raw_dir.name,
-        raw_digests,
-        text_digests,
-        EXTRACTION_VERSION,
+        [],
+        raw_fetch=raw_dir.name,
+        raw_digests=raw_digests,
+        text_digests={s: _sha256(d.text.encode()) for s, d in documents.items()},
+        extraction_version=EXTRACTION_VERSION,
+        documents=documents,
+    )
+    return rechunk(snapshot, chunks)
+
+
+def rechunk(snapshot: Snapshot, chunks: ChunkConfig) -> Snapshot:
+    """Return the snapshot with passages, digests and spans for ``chunks``.
+
+    Only layer 3 changes: the publications, raw references and layer 2 text
+    and hashes are shared, so two configs always describe the same extraction.
+    """
+    if not snapshot.documents:
+        raise ValueError(
+            "the snapshot has no layer 2 text to chunk; rebuild it with "
+            "build_fintrac_corpus.py --reextract"
+        )
+    passages: list[Passage] = []
+    digests: dict[str, str] = {}
+    spans: dict[str, tuple[int, int]] = {}
+    for publication in snapshot.publications:
+        chunked = chunk_document(
+            publication, snapshot.documents[publication.slug], chunks
+        )
+        digests[publication.slug] = document_digest(p for p, _ in chunked)
+        for passage, span in chunked:
+            passages.append(passage)
+            spans[passage.passage_id] = span
+    return dataclasses.replace(
+        snapshot, passages=passages, digests=digests, spans=spans, chunks=chunks
     )
 
 
@@ -593,47 +771,95 @@ def snapshot_path(dest: Path | None = None) -> Path:
     return cache_dir(dest) / "fintrac" / "snapshot.json"
 
 
+#: Snapshot file layout. v2 stores layer 2 text, not passages.
+SNAPSHOT_VERSION = 2
+
+
 def write_snapshot(snapshot: Snapshot, path: Path) -> None:
-    """Write the snapshot (contains article text: local cache only)."""
+    """Write the snapshot (contains article text: local cache only).
+
+    Only layers 1 and 2 are stored; passages are re-derived on read for
+    whatever :class:`ChunkConfig` the reader asks for.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "parser_version": PARSER_VERSION,
+        "snapshot_version": SNAPSHOT_VERSION,
+        "extraction_version": snapshot.extraction_version,
         "fetched_at": snapshot.fetched_at,
         "index_url": INDEX_URL,
         "licence": asdict(FINTRAC_LICENCE),
-        "publications": [asdict(p) for p in snapshot.publications],
-        "passages": [asdict(p) for p in snapshot.passages],
-        "digests": snapshot.digests,
         "raw_fetch": snapshot.raw_fetch,
+        "publications": [asdict(p) for p in snapshot.publications],
         "raw_digests": snapshot.raw_digests,
         "text_digests": snapshot.text_digests,
-        "extraction_version": snapshot.extraction_version,
+        "documents": {
+            slug: {
+                "title": d.title,
+                "text": d.text,
+                "sections": [
+                    [s.heading, [list(x) for x in s.lines]] for s in d.sections
+                ],
+            }
+            for slug, d in snapshot.documents.items()
+        },
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def read_snapshot(path: Path) -> Snapshot:
-    """Read a snapshot written by :func:`write_snapshot`."""
+def read_raw_fetch(path: Path) -> str | None:
+    """Return the raw fetch a snapshot file was extracted from, any layout."""
+    raw_fetch: str | None = json.loads(Path(path).read_text(encoding="utf-8")).get(
+        "raw_fetch"
+    )
+    return raw_fetch
+
+
+def read_snapshot(path: Path, chunks: ChunkConfig = DEFAULT_CHUNKS) -> Snapshot:
+    """Read a snapshot written by :func:`write_snapshot`, chunked with ``chunks``.
+
+    Raises
+    ------
+    ValueError
+        When the file predates layer 2 text or was extracted by another
+        :data:`EXTRACTION_VERSION`; rebuild it offline with ``--reextract``.
+    """
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if payload.get("parser_version") != PARSER_VERSION:
+    if payload.get("snapshot_version") != SNAPSHOT_VERSION:
         raise ValueError(
-            f"snapshot parser {payload.get('parser_version')!r} differs from {PARSER_VERSION!r}; rebuild it"
+            f"{path} predates the v{SNAPSHOT_VERSION} snapshot layout; rebuild it "
+            "offline with build_fintrac_corpus.py --reextract"
+        )
+    if payload["extraction_version"] != EXTRACTION_VERSION:
+        raise ValueError(
+            f"{path} was extracted by {payload['extraction_version']!r}, the code is "
+            f"{EXTRACTION_VERSION!r}; rebuild it with build_fintrac_corpus.py --reextract"
         )
     publications = [
         Publication(**{**p, "topics": tuple(p["topics"])})
         for p in payload["publications"]
     ]
-    passages = [Passage(**p) for p in payload["passages"]]
-    return Snapshot(
+    documents = {
+        slug: ExtractedDocument(
+            d["title"],
+            d["text"],
+            tuple(
+                TextSection(heading, tuple((s, e) for s, e in lines))
+                for heading, lines in d["sections"]
+            ),
+        )
+        for slug, d in payload["documents"].items()
+    }
+    snapshot = Snapshot(
         payload["fetched_at"],
         publications,
-        passages,
-        payload["digests"],
-        payload.get("raw_fetch"),
-        payload.get("raw_digests", {}),
-        payload.get("text_digests", {}),
-        payload.get("extraction_version"),
+        [],
+        raw_fetch=payload["raw_fetch"],
+        raw_digests=payload["raw_digests"],
+        text_digests=payload["text_digests"],
+        extraction_version=payload["extraction_version"],
+        documents=documents,
     )
+    return rechunk(snapshot, chunks)
 
 
 def corpus_digest(snapshot: Snapshot) -> str:
@@ -659,7 +885,9 @@ def manifest_from(snapshot: Snapshot) -> dict[str, Any]:
             "be pinned; rebuild it with build_fintrac_corpus.py --reextract"
         )
     counts: dict[str, int] = {}
-    for p in snapshot.passages:
+    # Informational only, and always for the default chunking, so the
+    # committed manifest does not depend on which config the caller loaded.
+    for p in rechunk(snapshot, DEFAULT_CHUNKS).passages:
         slug = p.passage_id.split("::")[1]
         counts[slug] = counts.get(slug, 0) + 1
     return {

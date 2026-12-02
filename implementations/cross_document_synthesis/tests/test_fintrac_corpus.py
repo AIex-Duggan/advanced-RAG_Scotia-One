@@ -1,11 +1,11 @@
 """Check the committed FINTRAC questions and their RI #2 corpus loading."""
 
+import hashlib
 import json
 from collections import Counter
 
 import pytest
 from aieng.advanced_rag.corpora import fintrac
-from aieng.advanced_rag.corpora.musique import Passage
 from synthesis_lab import corpora
 
 
@@ -63,15 +63,20 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     folder.mkdir()
     (folder / "questions.json").write_text(json.dumps({"version": "t", "questions": rows}))
     publication = fintrac.Publication("operation/demo", "u", "Demo", "Operational alert", ("Fraud",), "2030-01-01")
-    passages = [Passage("fintrac::operation/demo::000", "Demo", "Project Pomme tracks orchard layering.")]
-    snap = fintrac.Snapshot(
-        "2030-01-02T00:00:00+00:00",
-        [publication],
-        passages,
-        {"operation/demo": fintrac.document_digest(passages)},
-        raw_digests={"operation/demo": "a" * 64},
-        text_digests={"operation/demo": "b" * 64},
-        extraction_version=fintrac.EXTRACTION_VERSION,
+    lines = ("Project Pomme tracks orchard layering.", "It reports to FINTRAC.")
+    document = fintrac.layout_document("Demo", [fintrac.Section("Overview", lines)])
+    snap = fintrac.rechunk(
+        fintrac.Snapshot(
+            "2030-01-02T00:00:00+00:00",
+            [publication],
+            [],
+            raw_fetch="20300102T000000Z",
+            raw_digests={"operation/demo": "a" * 64},
+            text_digests={"operation/demo": hashlib.sha256(document.text.encode()).hexdigest()},
+            extraction_version=fintrac.EXTRACTION_VERSION,
+            documents={"operation/demo": document},
+        ),
+        fintrac.DEFAULT_CHUNKS,
     )
     fintrac.write_snapshot(snap, tmp_path / "snapshot.json")
     (folder / "manifest.json").write_text(json.dumps(fintrac.manifest_from(snap)))
@@ -83,3 +88,9 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     assert loaded.provenance["split"] == "test"
     everything = corpora.load_fintrac("fintrac", snapshot=tmp_path / "snapshot.json")
     assert {q.question_id for q in everything.questions} == {"fintrac::a", "fintrac::b"}
+
+    # A second chunk config loads from the same snapshot: same text, other passages.
+    small = corpora.load_fintrac("fintrac", snapshot=tmp_path / "snapshot.json", chunks=fintrac.ChunkConfig(40))
+    assert [p.text for p in everything.passages] == ["\n".join(lines)]
+    assert [p.text for p in small.passages] == list(lines)
+    assert small.provenance["corpus_sha256"] != everything.provenance["corpus_sha256"]
