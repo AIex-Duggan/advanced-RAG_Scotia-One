@@ -49,13 +49,13 @@ INDEX_URL = f"{BASE_URL}/intel/sintel-eng.json"
 #: or :func:`layout_document`. The manifest's ``text_sha256`` values depend on
 #: it, so a manifest pinned under another extraction version is refused, never
 #: compared. Chunking never touches it.
-EXTRACTION_VERSION = "fintrac-extract-v1"
+EXTRACTION_VERSION = "fintrac-extract-v2"
 
 #: Layer 3. Bump when the chunking algorithm changes (:func:`chunk_document`),
 #: not when a :class:`ChunkConfig` value changes: the config is its own label.
 #: Passages are cut on every read, so nothing stored depends on it; it names
 #: the passages in provenance (:attr:`ChunkConfig.key`).
-CHUNKER_VERSION = "fintrac-chunk-v1"
+CHUNKER_VERSION = "fintrac-chunk-v2"
 
 #: Manifest layout. v2 records a raw HTML and an extracted-text hash per page,
 #: and nothing about chunking.
@@ -63,6 +63,11 @@ MANIFEST_VERSION = 2
 
 #: Passages longer than this are split at line, then sentence, boundaries.
 MAX_PASSAGE_CHARS = 1500
+
+#: Passages shorter than this are merged or rebalanced (chunker v2): a whole
+#: section this short joins its neighbour, and a section's short last passage
+#: takes lines from the one before. Capped at a third of the packing limit.
+MIN_PASSAGE_CHARS = 200
 
 FINTRAC_LICENCE = Licence(
     name="Government of Canada terms and conditions (Crown copyright)",
@@ -95,6 +100,10 @@ _BLOCK_TAGS = frozenset(
     }
 )  # fmt: skip
 _HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+#: Table cells. Inside a ``<tr>`` they are joined with this separator onto one
+#: line, and block tags inside a cell add a space instead of a line break.
+_CELL_TAGS = frozenset({"td", "th"})
+CELL_SEPARATOR = " | "
 _VOID = frozenset(
     {
         "br",
@@ -205,10 +214,13 @@ class TextSection:
         The ``<h2>`` heading, or "Overview" for text before the first one.
     lines : tuple of (int, int)
         ``(start, end)`` of each extracted line in :attr:`ExtractedDocument.text`.
+    heading_span : (int, int) or None
+        ``(start, end)`` of the ``## <heading>`` line; None for "Overview".
     """
 
     heading: str
     lines: tuple[tuple[int, int], ...]
+    heading_span: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -322,7 +334,11 @@ def parse_index(payload: bytes) -> list[Publication]:
 
 
 class _MainText(HTMLParser):
-    """Collect heading and block text from ``<main>``, skipping page furniture."""
+    """Collect heading and block text from ``<main>``, skipping page furniture.
+
+    Every block tag starts a new line, except inside a table row: a ``<tr>``
+    becomes one line with its cells joined by :data:`CELL_SEPARATOR`.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -332,6 +348,8 @@ class _MainText(HTMLParser):
         self.items: list[tuple[int, str]] = []  # (heading level or 0 for text, text)
         self.buffer: list[str] = []
         self.heading: int = 0
+        self.row_depth = 0
+        self.cells_in_row = 0
 
     def _flush(self) -> None:
         text = _clean("".join(self.buffer))
@@ -365,6 +383,16 @@ class _MainText(HTMLParser):
         if tag in _HEADINGS:
             self._flush()
             self.heading = _HEADINGS[tag]
+        elif tag == "tr":
+            self._flush()
+            self.row_depth += 1
+            self.cells_in_row = 0
+        elif self.row_depth and tag in _CELL_TAGS:
+            if self.cells_in_row:
+                self.buffer.append(CELL_SEPARATOR)
+            self.cells_in_row += 1
+        elif self.row_depth and tag in _BLOCK_TAGS:
+            self.buffer.append(" ")
         elif tag in _BLOCK_TAGS:
             self._flush()
 
@@ -387,6 +415,11 @@ class _MainText(HTMLParser):
         if tag in _HEADINGS:
             self._flush()
             self.heading = 0
+        elif tag == "tr" and self.row_depth:
+            self._flush()
+            self.row_depth -= 1
+        elif self.row_depth and tag in _BLOCK_TAGS:
+            self.buffer.append(" ")
         elif tag in _BLOCK_TAGS:
             self._flush()
         if tag == "main":
@@ -442,7 +475,9 @@ def layout_document(page_title: str, sections: Sequence[Section]) -> ExtractedDo
     laid_out: list[TextSection] = []
     for section in sections:
         text += "\n\n"
+        heading_span = None
         if section.heading != "Overview":
+            heading_span = (len(text), len(text) + 3 + len(section.heading))
             text += f"## {section.heading}\n"
         spans = []
         for i, line in enumerate(section.lines):
@@ -450,7 +485,7 @@ def layout_document(page_title: str, sections: Sequence[Section]) -> ExtractedDo
                 text += "\n"
             spans.append((len(text), len(text) + len(line)))
             text += line
-        laid_out.append(TextSection(section.heading, tuple(spans)))
+        laid_out.append(TextSection(section.heading, tuple(spans), heading_span))
     return ExtractedDocument(page_title, text + "\n", tuple(laid_out))
 
 
@@ -519,6 +554,102 @@ def _tail(
     return out
 
 
+Span = tuple[int, int]
+
+
+def _joined(spans: Sequence[Span]) -> int:
+    """Length of the spans' text joined by one separator each."""
+    return sum(e - s for s, e in spans) + max(len(spans) - 1, 0)
+
+
+def _units(
+    document: ExtractedDocument, limit: int, min_chars: int
+) -> list[tuple[str, list[Span]]]:
+    """Group sections into chunking units, folding short sections into neighbours.
+
+    A section whose text is under ``min_chars`` (a page header such as
+    "Reference number: ... May 2022", or a one-line "Reporting" section) is
+    prepended to the next section, or appended to the previous one when it is
+    last. A folded section keeps its ``## heading`` line as text, and so does
+    the receiving section when text was folded in ahead of it; the unit takes
+    the heading of the section it was folded into.
+    """
+    units: list[tuple[str, list[Span]]] = []
+    pending: list[Span] = []
+    last = len(document.sections) - 1
+    for i, section in enumerate(document.sections):
+        pieces = _pieces(document, section, limit)
+        own = [section.heading_span] if section.heading_span else []
+        if _joined(pieces) < min_chars:
+            if i < last:
+                pending += own + pieces
+                continue
+            if units:
+                units[-1][1].extend(pending + own + pieces)
+                pending = []
+                continue
+        # After folded text, the unit's own heading line keeps the text contiguous.
+        units.append((section.heading, pending + own + pieces if pending else pieces))
+        pending = []
+    return units
+
+
+def _fill(text: str, piece: Span, room: int) -> int:
+    """Return where to cut ``piece`` so its leading sentences fit in ``room``.
+
+    The cut is just after a sentence end (``.;:!?``) and before the following
+    space; ``piece[0]`` when not even the first sentence fits.
+    """
+    start, end = piece
+    cut = start
+    for match in re.finditer(r"[.;:!?](?=\s)", text[start:end]):
+        at = start + match.end()
+        if at - start > room:
+            break
+        cut = at
+    return cut
+
+
+def _pack(
+    text: str, pieces: list[Span], limit: int, min_chars: int
+) -> list[list[Span]]:
+    """Pack pieces into groups of at most ``limit`` joined characters.
+
+    Whole lines are preferred. When the next line does not fit and the group
+    is still under ``min_chars``, the line's leading sentences that fit are
+    taken and the rest starts the next group. A last group under ``min_chars``
+    takes whole pieces from the end of the group before it, while that keeps
+    both within bounds.
+    """
+    groups: list[list[Span]] = []
+    current: list[Span] = []
+    queue = list(pieces)
+    while queue:
+        piece = queue.pop(0)
+        if current and _joined(current) + 1 + (piece[1] - piece[0]) > limit:
+            if _joined(current) < min_chars:
+                cut = _fill(text, piece, limit - _joined(current) - 1)
+                if cut > piece[0]:
+                    current.append((piece[0], cut))
+                    rest = cut
+                    while rest < piece[1] and text[rest].isspace():
+                        rest += 1
+                    piece = (rest, piece[1])
+            groups.append(current)
+            current = []
+        current.append(piece)
+    if current:
+        groups.append(current)
+    if len(groups) >= 2:
+        before, tail = groups[-2], groups[-1]
+        while _joined(tail) < min_chars and len(before) > 1:
+            moved = before[-1][1] - before[-1][0] + 1
+            if _joined(tail) + moved > limit or _joined(before) - moved < min_chars:
+                break
+            tail.insert(0, before.pop())
+    return groups
+
+
 def chunk_document(
     publication: Publication,
     document: ExtractedDocument,
@@ -526,39 +657,41 @@ def chunk_document(
 ) -> list[tuple[Passage, tuple[int, int]]]:
     """Cut one layer 2 document into passages, each with its span in the text.
 
-    Lines (or sentence pieces of over-long lines) are packed into passages of
-    at most ``config.max_chars`` characters, never across a section boundary;
-    a single sentence longer than that stays whole. With ``config.overlap``,
-    every passage after the first in a section starts with the last
-    ``overlap`` characters of the previous one, beginning at a word boundary
-    (fewer when the next line leaves no room under ``max_chars``). Passage IDs are
-    ``fintrac::<slug>::<nnn>`` in page order; the title carries the page title
-    and section heading so a passage read alone keeps its context. The span is
-    ``(start, end)`` in ``document.text``, from the first to the last
-    character it covers.
+    Chunker v2 (:data:`CHUNKER_VERSION`):
+
+    1. Sections under the minimum length are folded into a neighbour
+       (:func:`_units`), so a page header never stands alone.
+    2. Each unit's lines (over-long lines split at sentences) are packed into
+       groups of at most ``max_chars - overlap`` characters, preferring whole
+       lines but taking leading sentences of a line to fill a short group,
+       and a short last group is rebalanced from the one before
+       (:func:`_pack`). A single sentence longer than the limit stays whole.
+    3. With ``config.overlap``, every group after the first in a unit is
+       prefixed with the last ``overlap`` characters of the previous group,
+       starting on a whole word (:func:`_tail`); the reserved room keeps the
+       passage within ``max_chars``.
+
+    The minimum is :data:`MIN_PASSAGE_CHARS`, capped at a third of the packing
+    limit. Passage IDs are ``fintrac::<slug>::<nnn>`` in page order; the title
+    carries the page title and the unit's heading. The passage text is exactly
+    ``document.text[start:end]`` for its span.
     """
+    limit = config.max_chars - config.overlap
+    min_chars = min(MIN_PASSAGE_CHARS, limit // 3)
     out: list[tuple[Passage, tuple[int, int]]] = []
-
-    def size(lines: list[tuple[int, int]]) -> int:
-        return sum(e - s + 1 for s, e in lines)
-
-    def emit(heading: str, lines: list[tuple[int, int]]) -> None:
-        texts = [document.text[s:e] for s, e in lines]
-        passage = _passage(publication, document.title, heading, texts, len(out))
-        out.append((passage, (lines[0][0], lines[-1][1])))
-
-    limit = config.max_chars
-    for section in document.sections:
-        current: list[tuple[int, int]] = []
-        for piece in _pieces(document, section, limit):
-            if current and size(current) + piece[1] - piece[0] > limit:
-                emit(section.heading, current)
-                # Room left for the repeat once this piece and its separator fit.
-                budget = min(config.overlap, limit - (piece[1] - piece[0]) - 1)
-                current = _tail(document.text, current, budget)
-            current.append(piece)
-        if current:
-            emit(section.heading, current)
+    for heading, pieces in _units(document, limit, min_chars):
+        groups = _pack(document.text, pieces, limit, min_chars)
+        for j, group in enumerate(groups):
+            spans = list(group)
+            if j and config.overlap:
+                budget = min(config.overlap, config.max_chars - _joined(group) - 1)
+                spans = _tail(document.text, groups[j - 1], budget) + spans
+            span = (spans[0][0], spans[-1][1])
+            # The passage is exactly this stretch of layer 2 text: the pieces
+            # are contiguous, so the span covers nothing else.
+            text = document.text[span[0] : span[1]]
+            passage = _passage(publication, document.title, heading, [text], len(out))
+            out.append((passage, span))
     return out
 
 
@@ -810,7 +943,8 @@ def write_snapshot(snapshot: Snapshot, path: Path) -> None:
                 "title": d.title,
                 "text": d.text,
                 "sections": [
-                    [s.heading, [list(x) for x in s.lines]] for s in d.sections
+                    [s.heading, [list(x) for x in s.lines], s.heading_span]
+                    for s in d.sections
                 ],
             }
             for slug, d in snapshot.documents.items()
@@ -856,8 +990,12 @@ def read_snapshot(path: Path, chunks: ChunkConfig = DEFAULT_CHUNKS) -> Snapshot:
             d["title"],
             d["text"],
             tuple(
-                TextSection(heading, tuple((s, e) for s, e in lines))
-                for heading, lines in d["sections"]
+                TextSection(
+                    heading,
+                    tuple((s, e) for s, e in lines),
+                    tuple(span) if span else None,
+                )
+                for heading, lines, span in d["sections"]
             ),
         )
         for slug, d in payload["documents"].items()

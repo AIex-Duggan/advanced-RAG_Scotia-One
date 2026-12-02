@@ -1,6 +1,6 @@
 {
  "manifest_version": 2,
- "extraction_version": "fintrac-extract-v1",
+ "extraction_version": "fintrac-extract-v2",
  "fetched_at": "2026-12-02T17:37:22+00:00",
  "raw_fetch": "20261202T173722Z",
  "index_url": "https://fintrac-canafe.canada.ca/intel/sintel-eng.json",
@@ -193,7 +193,7 @@
    ],
    "published": "2019-07-24",
    "raw_sha256": "5217ac97c64b3bcbc6c18ff1f281710fd7afed864e3e52530eb18f914d8ba357",
-   "text_sha256": "62e56d5e82aaf1d6da582cce6d2e926ce355bc881d94e3f88c7a2aae63b5fc97"
+   "text_sha256": "1a8a179166b9b5754a9017af35c93dbb8b7df3795854579cb0bd12f1dad2cfb1"
   },
   {
    "slug": "operation/exploitation",
@@ -302,7 +302,7 @@
    ],
    "published": "2016-11-14",
    "raw_sha256": "4d1ab00540020357bfa293c21d42976ef0bdc36b9cedcf7bb842f0f36c889b3e",
-   "text_sha256": "c8022c675ff49bc12449a8096872d038248df7b8ba34ff15eb7c575c9b4d48f7"
+   "text_sha256": "6db60d58418b3fea0d5fea6715d908c30bdedc0cd437a2389bf647427d6d41d6"
   },
   {
    "slug": "operation/rf",

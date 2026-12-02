@@ -341,14 +341,14 @@ def test_text_change_blocks_even_with_the_same_raw_template(tmp_path):
 def test_extraction_version_change_refuses_to_compare(tmp_path, monkeypatch):
     snap = _snapshot(tmp_path)
     manifest = fintrac.manifest_from(snap)
-    monkeypatch.setattr(fintrac, "EXTRACTION_VERSION", "fintrac-extract-v2")
+    monkeypatch.setattr(fintrac, "EXTRACTION_VERSION", "fintrac-extract-next")
     again = fintrac.snapshot_from_raw(tmp_path / "raw" / snap.raw_fetch)
     # Same raw input, new extraction code: the hashes must not be compared.
     assert again.raw_digests == snap.raw_digests
     with pytest.raises(ValueError, match="--reextract"):
         fintrac.check_against_manifest(again, manifest, allow_drift=True)
     # After re-extracting, re-pinning records the new version.
-    assert fintrac.manifest_from(again)["extraction_version"] == "fintrac-extract-v2"
+    assert fintrac.manifest_from(again)["extraction_version"] == "fintrac-extract-next"
 
 
 def test_v1_manifest_and_pre_v2_snapshot_are_refused(tmp_path):
@@ -401,9 +401,8 @@ def test_every_passage_maps_to_its_span_in_the_text(tmp_path):
         text = chunked.documents["operation/demo"].text
         for p in chunked.passages:
             start, end = chunked.spans[p.passage_id]
-            # Sentence pieces of one long line are joined by "\n" in the passage
-            # but by " " in the text, so compare with whitespace folded.
-            assert fintrac.normalize(p.text) == fintrac.normalize(text[start:end])
+            # Chunker v2: a passage is exactly its span of layer 2 text.
+            assert p.text == text[start:end]
 
 
 def test_two_chunk_configs_from_the_same_raw_html(tmp_path):
@@ -504,6 +503,78 @@ def test_old_snapshot_layout_asks_for_reextract(tmp_path):
     with pytest.raises(ValueError, match="--reextract"):
         fintrac.read_snapshot(path)
     assert fintrac.read_raw_fetch(path) == "x"
+
+
+# B3 and B4: short passages are folded or rebalanced; table rows stay whole.
+
+
+def _doc(*sections):
+    return fintrac.layout_document(
+        "Page", [fintrac.Section(h, tuple(ls)) for h, ls in sections]
+    )
+
+
+def test_table_rows_become_one_line_each():
+    page = """<html><body><main><h1>T</h1><h2>Indicators</h2>
+    <table><caption>Indicator types</caption>
+    <tr><th>Type</th><th>Indicator</th></tr>
+    <tr><td>T</td><td><p>Structuring deposits.</p><p>Second paragraph.</p></td></tr>
+    <tr><td>B</td><td>Avoids questions.</td></tr></table>
+    <p>After the table.</p></main></body></html>"""
+    _, [section] = fintrac.extract_sections(page)
+    assert section.lines == (
+        "Indicator types",
+        "Type | Indicator",
+        "T | Structuring deposits. Second paragraph.",
+        "B | Avoids questions.",
+        "After the table.",
+    )
+
+
+def test_a_short_header_section_folds_into_the_next_section():
+    header = ("Reference number: DEMO-2030-OA001 January 2030",)
+    body = tuple(f"Content sentence number {i} about the scheme." for i in range(12))
+    document = _doc(("Overview", header), ("Background", body))
+    chunked = fintrac.chunk_document(_publication(), document)
+    [(first, span)] = chunked
+    assert first.text.startswith(header[0] + "\n\n## Background\nContent sentence")
+    assert first.title.endswith(" - Background")
+    assert first.text == document.text[span[0] : span[1]]
+
+
+def test_a_short_last_section_folds_into_the_previous_one():
+    body = tuple(f"Content sentence number {i} about the scheme." for i in range(12))
+    document = _doc(("Background", body), ("Reporting", ("Report it.",)))
+    [(only, _)] = fintrac.chunk_document(_publication(), document)
+    assert only.text.endswith("## Reporting\nReport it.")
+    assert only.title.endswith(" - Background")
+
+
+def test_a_short_tail_takes_lines_from_the_passage_before():
+    lines = ("a" * 200, "b" * 90, "c" * 60)
+    document = _doc(("Body", lines))
+    chunked = fintrac.chunk_document(_publication(), document, fintrac.ChunkConfig(300))
+    # Plain packing would give [200 + 90] and a 60-character tail.
+    assert [len(p.text) for p, _ in chunked] == [200, 151]
+
+
+def test_a_short_group_is_filled_with_leading_sentences():
+    long_line = " ".join(f"Sentence {i} is about the scheme." for i in range(30))
+    document = _doc(("Body", ("Short opening line.", long_line)))
+    chunked = fintrac.chunk_document(_publication(), document, fintrac.ChunkConfig(300))
+    first = chunked[0][0].text
+    # Greedy line packing would leave "Short opening line." alone.
+    assert first.startswith("Short opening line.\nSentence 0 is about")
+    assert first.endswith(".") and 100 <= len(first) <= 300
+    assert all(p.text == document.text[s:e] for p, (s, e) in chunked)
+
+
+def test_no_short_passages_in_the_fixture_page(tmp_path):
+    snap = _snapshot(tmp_path)
+    for config in (fintrac.DEFAULT_CHUNKS, fintrac.ChunkConfig(300)):
+        chunked = fintrac.rechunk(snap, config)
+        minimum = min(fintrac.MIN_PASSAGE_CHARS, config.max_chars // 3)
+        assert all(len(p.text) >= minimum for p in chunked.passages)
 
 
 def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
