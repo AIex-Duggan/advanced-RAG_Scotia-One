@@ -3,7 +3,8 @@
 27 FINTRAC publications (operational alerts, special bulletins, operational
 briefs, sectoral and geographic advisories, and the 2018 terrorist financing
 assessment) listed at <https://fintrac-canafe.canada.ca/intel/sintel-eng>,
-split into section-level passages, with 149 questions for training and testing.
+with 149 questions for training and testing. Passages are cut from the
+extracted text at load time, so the chunk size and overlap are parameters.
 
 ## Question types
 
@@ -40,7 +41,71 @@ if none does, and `cross-split` otherwise. Null questions are split by hash.
 A method tuned on train has therefore never seen a test publication's
 evidence. The partition is recorded in `questions.json` under `split`.
 
-## Answers, items and the audit
+## Evidence and gold
+
+Each evidence entry names a publication and an anchor: a short locator phrase
+of at most 20 words, not an excerpt. At load time the anchor is found in the
+publication's extracted text (ignoring case, typographic quotes and dashes, and
+line breaks) and becomes a character span, `FintracQuestion.evidence_spans`.
+That span is the gold. It does not depend on chunking.
+
+The gold passages (`supporting_ids`) are the passages of the loaded chunk config
+that overlap a span. An anchor that crosses a passage boundary makes both
+passages gold, and with overlapping chunks an anchor in the repeated text sits
+in two passages. Every anchor must resolve or the build fails and names the
+question.
+
+## Scoring
+
+### Answers: items
+
+Each answerable question has required **items**: what a complete answer must
+name. An item is a string or a list of aliases for the same thing:
+
+```json
+"items": ["LEGION", ["Canada Revenue Agency", "CRA"]]
+```
+
+A question without `items` is scored on its `answers`, taken as one item whose
+aliases are the accepted answers, so a wrong answer scores 0.
+
+| Metric | Meaning |
+| --- | --- |
+| `item_recall` | Share of required items the answer names (any alias). **Primary metric for FINTRAC experiments.** |
+| `item_precision` | Share of the items the answer claims that are required items. Penalizes answers that list every candidate. |
+| `item_f1` | Harmonic mean of the two |
+| `item_complete` | 1 when every required item is named |
+
+Matching ignores case, punctuation, spacing and `#`/`*` prefixes, so
+"#ProjectLEGION" names `LEGION`. Precision splits the answer on commas,
+semicolons, slashes, line breaks, "and" and "or" after protecting item names;
+each distinct item named is one correct claim, and a short segment that brings
+in a word absent from the answers and items is a wrong claim. That split is a
+heuristic (a short correct aside can count as a wrong claim), which is why
+recall is primary. `fintrac.item_scores` returns all four.
+
+Token F1 and exact match are still reported in every run and are the shared
+metrics for cross-corpus tables, since MuSiQue and NaturalQuestions have no
+items. They are not the basis for FINTRAC conclusions: token F1 penalizes a
+correct list in another order or wording.
+
+### Retrieval: evidence-span coverage
+
+| Metric | Meaning |
+| --- | --- |
+| `generation_span_coverage` | Mean share of each evidence span covered by the passages sent to generation. **Primary retrieval metric.** |
+| `generation_all_spans_covered` | 1 when every evidence span is fully covered (the multi-hop requirement) |
+| `span_coverage_at_k`, `all_spans_covered_at_k` | The same over the top k retrieved passages, k = 5, 10, 20 |
+
+Passage recall (`recall_at_k`, `generation_recall`) is also reported but must
+not be used to compare chunk configs: with overlap, an anchor in the repeated
+text makes two passages gold, so retrieving either one scores 0.5 recall
+although the evidence is complete. Coverage counts it once.
+
+`paired_comparison` bootstraps item recall, item precision, item F1 and both
+generation coverage metrics alongside the original four.
+
+## Answers and the audit
 
 Each answerable question carries an `answer_check`:
 
@@ -51,38 +116,86 @@ Each answerable question carries an `answer_check`:
 | `title` | The answer names the evidence publication(s) | yes |
 | `derived` | The answer is reasoned from the evidence (an order, a comparison, yes or no) | no, reviewed by hand |
 
-`items` lists what a complete answer must name, for example the STR keywords
-`LEGION`, `Guardian` and `Dolus`. Token F1 penalizes a correct list in a
-different order or wording, so `fintrac.item_recall(answer, items)` scores the
-share of items named, ignoring case, punctuation and `#`/`*` prefixes. Notebook
-06 reports it beside F1.
-
-Every build runs `fintrac.audit_answers`. It fails if an audited answer is not
-backed by its evidence, which catches both authoring mistakes and later edits to
-a FINTRAC page. The current questions passed this audit against the live pages
-when they were written (December 2026). That check was automated; a review by
+Every build runs `fintrac.audit_answers`. It searches the extracted text within
+500 characters (`AUDIT_WINDOW_CHARS`) of each evidence span, so it gives the
+same verdict under every chunk config; every current answer lies within that
+window. It fails if an audited answer is not backed by its evidence, which
+catches both authoring mistakes and later edits to a FINTRAC page. A review by
 a second person is still worthwhile for the 18 `derived` answers.
+
+## How the corpus is built
+
+The pipeline has three layers, each with its own hash or version:
+
+| Layer | What | Identity |
+| --- | --- | --- |
+| 1. Raw HTML | The index and each page, saved per fetch under `raw/<UTC time>/` beside the snapshot | SHA-256 per page (`raw_sha256`) |
+| 2. Extracted text | One text per publication: title, then sections headed `## <heading>`; a table row is one line, cells joined by ` \| ` | SHA-256 per publication (`text_sha256`), `EXTRACTION_VERSION` |
+| 3. Passages | Cut from layer 2 by a `ChunkConfig` on every load | `ChunkConfig.key` (`CHUNKER_VERSION/c<size>-o<overlap>`) and `corpus_sha256` |
+
+`manifest.json` here records layers 1 and 2 (no article text) and is committed.
+Only a layer 2 change counts as drift: a page whose HTML changed but whose
+extracted text did not (a template or "Date modified" edit) prints a notice and
+passes. A manifest pinned under another `EXTRACTION_VERSION` is refused rather
+than compared.
 
 ## Build
 
-From the repository root, with network access to `fintrac-canafe.canada.ca`:
+From the repository root:
 
 ```bash
 export PYTHONPATH=aieng-advanced-rag
-python implementations/cross_document_synthesis/build_fintrac_corpus.py --pin   # first time
-python implementations/cross_document_synthesis/build_fintrac_corpus.py         # later: verify
+B=implementations/cross_document_synthesis/build_fintrac_corpus.py
+python $B                # fetch the live site, save raw HTML, verify against the manifest
+python $B --offline      # re-check the cached snapshot, no network
+python $B --reextract    # rebuild the snapshot from its saved raw HTML, no network
+python $B --pin          # accept this fetch and rewrite manifest.json
 ```
 
-The first command writes the snapshot (article text) to the shared corpus cache
-(`$ADVANCED_RAG_CORPUS_CACHE/fintrac/snapshot.json`) and `manifest.json` here
-(metadata and per-publication text digests, no article text). Commit the
-manifest. Later builds refuse a snapshot whose text differs from the manifest;
-`--allow-drift` reports the changed publications instead, and `--offline`
-re-checks the cached snapshot.
+The snapshot (article text) lives in the corpus cache
+(`$ADVANCED_RAG_CORPUS_CACHE/fintrac/snapshot.json`), never in the repository.
+A fetch is written to a staging file and replaces the cached snapshot only when
+it matches the manifest; a drifted fetch is kept as
+`snapshot.drift-<UTC time>.json` and the cache is left untouched.
+`--allow-drift` checks the questions against the new fetch without replacing
+the cache.
 
-Every evidence anchor must resolve inside its publication or the build fails
-and names the question. Anchors are short locator phrases, not excerpts; the
-loader maps each to the passage that holds its first occurrence.
+- **After pulling** a change to the extraction code, or when the cached
+  snapshot predates the current layout, run `--reextract`.
+- **After changing the extraction code yourself**, bump `EXTRACTION_VERSION`,
+  run `--reextract` to check every anchor still resolves, then `--reextract
+  --pin` and commit the manifest.
+- **When FINTRAC edits a page**, re-check the affected questions, then `--pin`
+  and commit the manifest with any question changes.
+
+## Chunk configs
+
+The default is 1,500 characters with no overlap (`fintrac.DEFAULT_CHUNKS`).
+Passages never cross a section, except that a section under 200 characters (a
+page header such as "Reference number: ... May 2022") is folded into its
+neighbour; a single sentence longer than the limit stays whole. Overlap repeats
+the last characters of the previous passage, starting on a whole word.
+
+```python
+# from implementations/cross_document_synthesis, with PYTHONPATH including aieng-advanced-rag
+from aieng.advanced_rag.corpora.fintrac import ChunkConfig
+from synthesis_lab.corpora import load_fintrac
+
+corpus = load_fintrac("fintrac-train", chunks=ChunkConfig(750, 125))
+```
+
+```bash
+python implementations/cross_document_synthesis/run_benchmark.py --live \
+  --corpus fintrac-train --method dense --per-category 0 \
+  --chunk-size 750 --chunk-overlap 125 --output runs/fintrac-train/dense-c750-o125.json
+```
+
+Each config gets its own `corpus_sha256` and its own vector cache
+(`vectors/<corpus>/<chunk key>/`). FINTRAC averages about 5.5 characters per
+token under the `bge-small-en-v1.5` tokenizer, whose window is 512 tokens: the
+default's longest passage is about 350 tokens, and every run report records how
+many passages exceed the window (`embeddings.truncation`). Sizes above about
+2,400 characters start to be truncated.
 
 ## Run
 
@@ -100,7 +213,7 @@ runs because supporting-passage recall is undefined for them; load them with
 ## Not covered
 
 The French pages (`-fra`) and content that exists only in a publication's PDF
-are not part of the corpus.
+are not part of the corpus. Footnotes are dropped by extraction.
 
 ## Rights
 
@@ -108,9 +221,10 @@ Crown copyright, reproduced under the Government of Canada
 [terms and conditions](https://www.canada.ca/en/transparency/terms.html):
 non-commercial reproduction is permitted with the full title, the author, a link
 to the source and due diligence on accuracy. Commercial redistribution needs
-written permission from FINTRAC. Article text therefore stays in the local
-cache, and copies are not official versions. Questions and answers are written
-for this repository; anchors are short locators of at most 20 words.
+written permission from FINTRAC. Article text and raw HTML therefore stay in
+the local cache, and copies are not official versions. Questions and answers
+are written for this repository; anchors are short locators of at most 20
+words.
 
 Attribution: Financial Transactions and Reports Analysis Centre of Canada
 (FINTRAC), strategic intelligence publications,
