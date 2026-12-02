@@ -52,8 +52,14 @@ class Corpus:
     provenance: dict[str, Any]
 
 
-def load_corpus(name: str, cache: Path, *, ruling: Path | None = None) -> Corpus:
-    """Load the available corpora; MultiHop-RAG articles need a rights record."""
+def load_corpus(name: str, cache: Path, *, ruling: Path | None = None, chunks: ChunkConfig | None = None) -> Corpus:
+    """Load the available corpora; MultiHop-RAG articles need a rights record.
+
+    ``chunks`` applies only to FINTRAC, the one corpus chunked here; the others
+    ship as fixed passages.
+    """
+    if chunks is not None and name not in FINTRAC_SPLITS:
+        raise ValueError(f"{name} ships as fixed passages; a chunk config applies only to FINTRAC")
     if name == "musique":
         passages, questions = load_musique(fetch_musique(dest=cache / "corpus"))
         return Corpus(
@@ -100,7 +106,7 @@ def load_corpus(name: str, cache: Path, *, ruling: Path | None = None) -> Corpus
             },
         )
     if name in FINTRAC_SPLITS:
-        return load_fintrac(name)
+        return load_fintrac(name, chunks=chunks)
     raise ValueError(
         f"corpus unavailable: {name}; the article text is outside ODC-BY, so pass --article-ruling with a rights record"
     )
@@ -152,8 +158,9 @@ def load_fintrac(
         {
             "revision": f"{manifest['extraction_version']}+{snap.chunks.key}@{manifest['fetched_at']}",
             "questions_sha256": fintrac.questions_sha256(questions_path),
-            # Layer 3: the exact passages, so a chunking change gets its own vectors.
+            # Layer 3: the chunk config and the exact passages it cut.
             "corpus_sha256": fintrac.corpus_digest(snap),
+            "chunks": snap.chunks.key,
             "split": split or "all",
             "licence": fintrac.FINTRAC_LICENCE.name,
         },

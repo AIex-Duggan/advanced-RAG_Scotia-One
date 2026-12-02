@@ -872,13 +872,15 @@ def read_snapshot(path: Path, chunks: ChunkConfig = DEFAULT_CHUNKS) -> Snapshot:
 
 
 def corpus_digest(snapshot: Snapshot) -> str:
-    """Return one SHA-256 over every document's chunk digest (layer 3).
+    """Return one SHA-256 naming the snapshot's passages (layer 3).
 
-    It changes whenever any passage ID, title or text changes, so it names the
-    exact passages a vector index was built from.
+    It covers the chunk key (:attr:`ChunkConfig.key`) and every document's
+    chunk digest, so it differs between chunk configs even where they happen
+    to cut identical passages, and changes whenever any passage ID, title or
+    text changes. It is ``corpus_sha256`` in benchmark provenance.
     """
     joined = "".join(f"{slug}:{d};" for slug, d in sorted(snapshot.digests.items()))
-    return _sha256(joined.encode())
+    return _sha256(f"{snapshot.chunks.key}\n{joined}".encode())
 
 
 def manifest_from(snapshot: Snapshot) -> dict[str, Any]:

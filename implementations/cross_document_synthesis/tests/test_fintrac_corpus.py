@@ -48,7 +48,11 @@ def test_missing_snapshot_explains_how_to_build(tmp_path):
         corpora.load_fintrac("fintrac-test", snapshot=tmp_path / "absent.json")
 
 
-def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatch):
+LINES = ("Project Pomme tracks orchard layering.", "It reports to FINTRAC.")
+
+
+def _fintrac_fixture(tmp_path, monkeypatch):
+    """Write a one-page snapshot, manifest and questions; return the snapshot path."""
     rows = [
         {"id": "fintrac::a", "split": "test", "category": "single-doc", "type": "lookup", "question": "Q?",
          "answers": ["Pomme"], "documents": ["operation/demo"],
@@ -63,8 +67,7 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     folder.mkdir()
     (folder / "questions.json").write_text(json.dumps({"version": "t", "questions": rows}))
     publication = fintrac.Publication("operation/demo", "u", "Demo", "Operational alert", ("Fraud",), "2030-01-01")
-    lines = ("Project Pomme tracks orchard layering.", "It reports to FINTRAC.")
-    document = fintrac.layout_document("Demo", [fintrac.Section("Overview", lines)])
+    document = fintrac.layout_document("Demo", [fintrac.Section("Overview", LINES)])
     snap = fintrac.rechunk(
         fintrac.Snapshot(
             "2030-01-02T00:00:00+00:00",
@@ -82,6 +85,11 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     (folder / "manifest.json").write_text(json.dumps(fintrac.manifest_from(snap)))
     monkeypatch.setattr(corpora, "FINTRAC_DIR", folder)
 
+    return tmp_path / "snapshot.json"
+
+
+def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatch):
+    _fintrac_fixture(tmp_path, monkeypatch)
     loaded = corpora.load_fintrac("fintrac-test", snapshot=tmp_path / "snapshot.json")
     assert [q.question_id for q in loaded.questions] == ["fintrac::a"]
     assert loaded.questions[0].supporting_ids == ("fintrac::operation/demo::000",)
@@ -91,10 +99,69 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
 
     # A second chunk config loads from the same snapshot: same text, other passages.
     small = corpora.load_fintrac("fintrac", snapshot=tmp_path / "snapshot.json", chunks=fintrac.ChunkConfig(40))
-    assert [p.text for p in everything.passages] == ["\n".join(lines)]
-    assert [p.text for p in small.passages] == list(lines)
+    assert [p.text for p in everything.passages] == ["\n".join(LINES)]
+    assert [p.text for p in small.passages] == list(LINES)
     assert small.provenance["corpus_sha256"] != everything.provenance["corpus_sha256"]
     assert "/c40-o0@" in small.provenance["revision"]
     assert everything.provenance["revision"].startswith(
         f"{fintrac.EXTRACTION_VERSION}+{fintrac.CHUNKER_VERSION}/c1500-o0@"
     )
+
+
+def test_chunk_key_is_in_provenance_and_corpus_digest(tmp_path, monkeypatch):
+    path = _fintrac_fixture(tmp_path, monkeypatch)
+    default = corpora.load_fintrac("fintrac", snapshot=path)
+    # c1500-o10 cuts the same single passage as the default here, yet is
+    # still a different corpus: the config itself is part of the digest.
+    same_cut = corpora.load_fintrac("fintrac", snapshot=path, chunks=fintrac.ChunkConfig(1500, 10))
+    assert [p.text for p in same_cut.passages] == [p.text for p in default.passages]
+    assert default.provenance["chunks"] == f"{fintrac.CHUNKER_VERSION}/c1500-o0"
+    assert same_cut.provenance["chunks"] == f"{fintrac.CHUNKER_VERSION}/c1500-o10"
+    assert same_cut.provenance["corpus_sha256"] != default.provenance["corpus_sha256"]
+
+
+def test_chunk_config_is_refused_for_fixed_passage_corpora(tmp_path):
+    with pytest.raises(ValueError, match="only to FINTRAC"):
+        corpora.load_corpus("musique", tmp_path, chunks=fintrac.ChunkConfig(500))
+
+
+def test_two_chunk_configs_get_separate_vector_caches(tmp_path, monkeypatch):
+    import numpy as np  # noqa: PLC0415
+    from synthesis_lab import vectors  # noqa: PLC0415
+
+    class FakeEncoder:
+        calls = 0
+
+        def describe(self):
+            return {"fake": True}
+
+        def encode(self, texts):
+            FakeEncoder.calls += 1
+            return [[float(len(t))] * 384 for t in texts]
+
+        def encode_queries(self, texts):
+            return [[1.0] * 384 for _ in texts]
+
+    monkeypatch.setattr(vectors, "local_embedder", lambda _: FakeEncoder())
+    path = _fintrac_fixture(tmp_path, monkeypatch)
+    cache = tmp_path / "cache"
+    default = corpora.load_fintrac("fintrac", snapshot=path)
+    small = corpora.load_fintrac("fintrac", snapshot=path, chunks=fintrac.ChunkConfig(40))
+
+    docs_default, _, manifest_default = vectors.corpus_vectors(default, cache)
+    docs_small, _, manifest_small = vectors.corpus_vectors(small, cache)
+    folders = {vectors.vector_folder(c, cache) for c in (default, small)}
+    assert len(folders) == 2 and all((f / "documents.npy").exists() for f in folders)
+    assert docs_default.shape == (1, 384) and docs_small.shape == (2, 384)
+    assert manifest_default["identity"]["chunks"] != manifest_small["identity"]["chunks"]
+    # Loading the default again reuses its own cache instead of re-encoding.
+    calls = FakeEncoder.calls
+    again, _, _ = vectors.corpus_vectors(default, cache)
+    assert FakeEncoder.calls == calls and np.array_equal(again, docs_default)
+
+
+def test_fixed_passage_corpora_keep_their_vector_path(tmp_path):
+    from synthesis_lab import vectors  # noqa: PLC0415
+
+    musique = corpora.Corpus("musique", (), (), {"corpus_sha256": "x"})
+    assert vectors.vector_folder(musique, tmp_path) == tmp_path / "vectors" / "musique"

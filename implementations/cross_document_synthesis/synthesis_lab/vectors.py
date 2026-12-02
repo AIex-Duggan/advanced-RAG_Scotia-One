@@ -17,6 +17,17 @@ from .dense_baseline import passage_text
 from .runtime import DEFAULT_CACHE, MODEL, MODEL_REVISION, embeddings, local_embedder, write_json
 
 
+def vector_folder(corpus: Corpus, cache: Path) -> Path:
+    """Return where a corpus's document vectors are cached.
+
+    A chunked corpus (FINTRAC) gets one folder per chunk key, so every config
+    keeps its own vectors; fixed-passage corpora keep their original path.
+    """
+    folder = cache / "vectors" / corpus.name
+    chunks = corpus.provenance.get("chunks")
+    return folder / chunks if chunks else folder
+
+
 def corpus_vectors(corpus: Corpus, cache: Path) -> tuple[np.ndarray, Any, dict[str, Any]]:
     """Return documents, a gold-free query encoder, and checked vector metadata."""
     encoder = local_embedder(DEFAULT_CACHE)
@@ -28,7 +39,9 @@ def corpus_vectors(corpus: Corpus, cache: Path) -> tuple[np.ndarray, Any, dict[s
         "encoder": encoder.describe(),
         "format": "title + newline + text",
     }
-    folder = cache / "vectors" / corpus.name
+    if "chunks" in corpus.provenance:
+        identity["chunks"] = corpus.provenance["chunks"]
+    folder = vector_folder(corpus, cache)
     folder.mkdir(parents=True, exist_ok=True)
     matrix_path, manifest_path = folder / "documents.npy", folder / "manifest.json"
     if matrix_path.exists() and manifest_path.exists():

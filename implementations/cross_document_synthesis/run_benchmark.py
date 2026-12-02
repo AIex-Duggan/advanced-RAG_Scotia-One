@@ -294,10 +294,27 @@ def main() -> None:
         help="Isolated generation/grading cache; namespace is part of resume identity",
     )
     parser.add_argument("--rewrites", type=Path)
+    parser.add_argument("--chunk-size", type=int, help="FINTRAC only: passage length in characters (default 1500)")
+    parser.add_argument(
+        "--chunk-overlap", type=int, help="FINTRAC only: characters repeated across passages (default 0)"
+    )
     parser.add_argument("--article-ruling", type=Path)
     args = parser.parse_args()
     if args.per_category < 0 or args.workers < 1:
         parser.error("selection must be non-negative and workers positive")
+    chunks = None
+    if args.chunk_size is not None or args.chunk_overlap is not None:
+        if not args.corpus.startswith("fintrac"):
+            parser.error("--chunk-size and --chunk-overlap apply only to FINTRAC corpora")
+        from aieng.advanced_rag.corpora.fintrac import MAX_PASSAGE_CHARS, ChunkConfig  # noqa: PLC0415
+
+        try:
+            chunks = ChunkConfig(
+                MAX_PASSAGE_CHARS if args.chunk_size is None else args.chunk_size,
+                0 if args.chunk_overlap is None else args.chunk_overlap,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     if not args.live:
         report = json.loads(args.output.read_text())
     else:
@@ -305,6 +322,7 @@ def main() -> None:
             args.corpus,
             DEFAULT_CACHE if args.corpus == "musique" else args.cache_dir / args.corpus,
             ruling=args.article_ruling,
+            chunks=chunks,
         )
         if args.rewrites:
             corpus = load_rewrites(args.rewrites, corpus)
