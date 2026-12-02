@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from synthesis_lab.corpora import Corpus, Question, load_corpus
-from synthesis_lab.evaluation import question_scores, summarize
+from synthesis_lab.evaluation import ITEM_KEYS, question_scores, summarize
 from synthesis_lab.runtime import DEFAULT_CACHE, write_json
 
 
@@ -126,7 +126,8 @@ def compact_report(report: dict[str, Any], corpus: Corpus) -> dict[str, Any]:
 
 def _answer_scores(question: Question, row: dict[str, Any]) -> dict[str, float]:
     scores = question_scores(question, row)
-    return {"exact_match": scores["exact_match"], "token_f1": scores["token_f1"]}
+    kept = ("exact_match", "token_f1", *ITEM_KEYS)
+    return {key: scores[key] for key in kept if key in scores}
 
 
 def main() -> None:

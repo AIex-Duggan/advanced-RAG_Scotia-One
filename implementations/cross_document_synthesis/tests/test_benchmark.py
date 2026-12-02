@@ -374,3 +374,51 @@ def test_failed_rows_get_no_coverage():
     row = {"question_id": "q", "failure": "timeout", "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
     metrics = summarize([question], [row])["overall"]["metrics"]
     assert metrics["generation_span_coverage"] == 0.0 and metrics["span_coverage_at_5"] == 0.0
+
+
+# M5: answers scored by items (decision 10).
+
+
+def _item_question(qid="q", items=(), answers=("Bank of Montreal", "BMO")):
+    return Question(qid, "Q?", answers, ("p1",), "single-doc", items=items, scored_by_items=True)
+
+
+def _row_for(qid, answer):
+    return {"question_id": qid, "answer": answer, "abstained": False, "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
+
+
+def test_item_metrics_score_wrong_and_padded_answers():
+    question = _item_question()
+    right = summarize([question], [_row_for("q", "It is led by BMO.")])["overall"]["metrics"]
+    wrong = summarize([question], [_row_for("q", "TD Bank leads it.")])["overall"]["metrics"]
+    padded = summarize([question], [_row_for("q", "BMO, TD or RBC")])["overall"]["metrics"]
+    assert (right["item_recall"], right["item_precision"]) == (1.0, 1.0)
+    assert (wrong["item_recall"], wrong["item_precision"]) == (0.0, 0.0)
+    assert padded["item_recall"] == 1.0 and padded["item_precision"] == pytest.approx(1 / 3)
+
+
+def test_item_metrics_only_for_questions_scored_by_items():
+    plain = Question("q", "Q?", ("a",), ("p1",), "single-doc")
+    metrics = summarize([plain], [_row_for("q", "a")])["overall"]["metrics"]
+    assert "item_recall" not in metrics
+
+
+def test_compact_export_keeps_item_scores():
+    from export_results import _answer_scores  # noqa: PLC0415
+    from synthesis_lab.evaluation import question_scores  # noqa: PLC0415
+
+    question = _item_question(items=(("Combat 18",), ("Blood and Honour",)))
+    row = _row_for("q", "Combat 18 only")
+    stored = _answer_scores(question, row)
+    assert stored["item_recall"] == 0.5 and "token_f1" in stored
+    compact = {k: v for k, v in row.items() if k != "answer"} | stored
+    assert question_scores(question, compact)["item_recall"] == 0.5
+
+
+def test_paired_comparison_bootstraps_item_metrics():
+    questions = [_item_question(f"q{i}") for i in range(4)]
+    arm = [_row_for(f"q{i}", "BMO") for i in range(4)]
+    control = [_row_for(f"q{i}", "TD") for i in range(4)]
+    result = paired_comparison(questions, arm, control, samples=250)
+    assert {"item_recall", "item_precision", "item_f1"} <= set(result["differences"])
+    assert result["differences"]["item_recall"]["mean"] == 1.0

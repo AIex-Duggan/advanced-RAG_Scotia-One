@@ -46,6 +46,11 @@ class Question:
     #: ``(passage_id, document, start, end)`` for the passages of the evidence
     #: documents, so retrieval can be scored as span coverage.
     passage_spans: tuple[tuple[str, str, int, int], ...] = ()
+    #: Required answer items, each a tuple of aliases (FINTRAC ``items``).
+    items: tuple[tuple[str, ...], ...] = ()
+    #: Score answers by items (decision 10): recall, precision, F1. A question
+    #: without items is scored on its answers as one aliased item.
+    scored_by_items: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,6 +194,8 @@ def _fintrac_question(q: Any, snap: Any) -> Question:
         q.category,
         evidence_spans=q.evidence_spans,
         passage_spans=passage_spans,
+        items=q.items,
+        scored_by_items=True,
     )
 
 

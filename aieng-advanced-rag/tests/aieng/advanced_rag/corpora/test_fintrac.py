@@ -803,3 +803,56 @@ def test_audit_window_is_measured_in_characters_around_the_span(tmp_path):
         "far: no accepted answer near its evidence"
     ]
     assert fintrac.audit_answers(path, snap, window=5000) == []
+
+
+# M5: item precision penalizes answers that list extra candidates.
+
+
+@pytest.mark.parametrize(
+    ("answer", "items", "answers", "precision"),
+    [
+        ("BMO", [], ["Bank of Montreal", "BMO"], 1.0),
+        ("It is led by the Bank of Montreal.", [], ["Bank of Montreal", "BMO"], 1.0),
+        ("BMO and TD", [], ["Bank of Montreal", "BMO"], 0.5),
+        ("Blood and Honour and Combat 18", ["Blood and Honour", "Combat 18"], [], 1.0),
+        (
+            "Bishnoi Gang, Bambiha Gang, and the Hells Angels",
+            ["Bishnoi Gang", "Bambiha Gang"],
+            [],
+            2 / 3,
+        ),
+        (
+            "#ProjectLEGION; high risk exchanges",
+            ["LEGION", "high-risk exchange", "Hong Kong"],
+            [],
+            1.0,
+        ),
+        ("TD Bank leads it.", [], ["Bank of Montreal", "BMO"], 0.0),
+        ("", [], ["BMO"], 0.0),
+    ],
+)
+def test_item_precision(answer, items, answers, precision):
+    assert fintrac.item_precision(answer, items, answers) == pytest.approx(precision)
+
+
+def test_an_item_named_twice_is_one_claim():
+    # "TD" and its full name are one correct claim, so naming both does not
+    # dilute a wrong claim: 2 distinct correct items, 1 wrong (RBC).
+    items = [
+        ["TD", "Toronto-Dominion Bank"],
+        ["CIBC", "Canadian Imperial Bank of Commerce"],
+    ]
+    answer = "TD, Toronto-Dominion Bank, CIBC and RBC"
+    assert fintrac.item_recall(answer, items) == 1.0
+    assert fintrac.item_precision(answer, items) == pytest.approx(2 / 3)
+    assert fintrac.item_precision("TD (Toronto-Dominion Bank) and CIBC", items) == 1.0
+
+
+def test_item_scores_combine_recall_and_precision():
+    scores = fintrac.item_scores("BMO and TD", [], ["Bank of Montreal", "BMO"])
+    assert scores == {
+        "item_recall": 1.0,
+        "item_precision": 0.5,
+        "item_f1": pytest.approx(2 / 3),
+        "item_complete": 1.0,
+    }

@@ -1390,6 +1390,141 @@ def item_recall(
     ) / len(required)
 
 
+#: An unmatched answer segment this short (in words) is counted as a claimed
+#: item; a longer one is read as explanation and left out of precision.
+CLAIM_MAX_WORDS = 4
+
+#: Words that never make a segment a claim of their own.
+_FILLER = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "of",
+        "in",
+        "on",
+        "at",
+        "for",
+        "to",
+        "with",
+        "by",
+        "from",
+        "its",
+        "their",
+        "his",
+        "her",
+        "this",
+        "that",
+        "these",
+        "those",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "it",
+        "they",
+        "both",
+        "either",
+        "each",
+        "also",
+        "as",
+    }
+)
+
+_CLAIM_SPLIT = re.compile(r"[,;/\n]+|\s+(?:and|or|and/or)\s+")
+
+
+def _protect_items(text: str, required: Sequence[Sequence[str]]) -> str:
+    r"""Replace each required item named in ``text`` with a numbered marker.
+
+    The marker is ``\x00<k>\x01`` for item ``k``, so a split never breaks an
+    item name and the item it stands for can be read back. Items are found
+    exactly as :func:`item_recall` finds them, on the :func:`squash`ed text,
+    and each match is mapped back to its stretch of ``text``; longer names are
+    placed first and matches never overlap.
+    """
+    where = [i for i, c in enumerate(text) if c.isascii() and c.isalnum()]
+    squashed = "".join(text[i] for i in where)
+    taken = [False] * len(squashed)
+    regions = []
+    owner: dict[str, int] = {}
+    for k, group in enumerate(required):
+        for name in map(squash, group):
+            if name:
+                owner.setdefault(name, k)
+    for name in sorted(owner, key=len, reverse=True):
+        at = squashed.find(name)
+        while at != -1:
+            if not any(taken[at : at + len(name)]):
+                taken[at : at + len(name)] = [True] * len(name)
+                regions.append((where[at], where[at + len(name) - 1] + 1, owner[name]))
+            at = squashed.find(name, at + 1)
+    for start, end, k in sorted(regions, reverse=True):
+        text = f"{text[:start]} \x00{k}\x01 {text[end:]}"
+    return text
+
+
+def item_precision(
+    answer: str, items: Sequence[Item], answers: Sequence[str] = ()
+) -> float:
+    """Return the share of the items an answer claims that are required items.
+
+    Item recall rewards an answer that lists every candidate; precision
+    penalizes it. Required item names are protected first, so "Blood and
+    Honour" stays whole, then the answer is split on commas, semicolons,
+    slashes, line breaks, "and" and "or". Each distinct required item named is
+    one correct claim, however often it is named ("TD" and "Toronto-Dominion
+    Bank" are one claim); an unmatched segment of at most :data:`CLAIM_MAX_WORDS`
+    words that brings in a word absent from the accepted answers and items
+    ("TD", "the Hells Angels") is a wrong claim; a longer one is explanation,
+    and one made only of reference words ("stones" from "precious metals and
+    stones") is part of a correct answer, so neither counts. An answer with no
+    claims scores 0, and every accepted answer scores 1.
+
+    The split is a heuristic: a short correct aside ("with FINTRAC") counts as
+    a wrong claim. Item recall stays the primary metric (decision 10).
+    """
+    required = [aliases(item) for item in items] or (
+        [tuple(answers)] if answers else []
+    )
+    if not required:
+        raise ValueError("item precision needs items or accepted answers")
+    text = _protect_items(normalize(answer), required)
+    reference = {
+        w
+        for t in (*answers, *(n for group in required for n in group))
+        for w in re.findall(r"[a-z0-9]+", normalize(t))
+    } | _FILLER
+    named: set[str] = set()
+    wrong = 0
+    for raw in _CLAIM_SPLIT.split(text):
+        segment = raw.strip(" .:!?\"'()")
+        markers = re.findall(r"\x00(\d+)\x01", segment)
+        words = re.findall(r"[a-z0-9]+", segment)
+        if markers:
+            named.update(markers)
+        elif words and len(words) <= CLAIM_MAX_WORDS and not set(words) <= reference:
+            wrong += 1
+    claims = len(named) + wrong
+    return len(named) / claims if claims else 0.0
+
+
+def item_scores(
+    answer: str, items: Sequence[Item], answers: Sequence[str] = ()
+) -> dict[str, float]:
+    """Return item recall, precision, F1 and completeness for one answer."""
+    recall = item_recall(answer, items, answers)
+    precision = item_precision(answer, items, answers)
+    f1 = 2 * recall * precision / (recall + precision) if recall + precision else 0.0
+    return {
+        "item_recall": recall,
+        "item_precision": precision,
+        "item_f1": f1,
+        "item_complete": float(recall == 1.0),
+    }
+
+
 def audit_answers(
     path: Path, snapshot: Snapshot, *, window: int = AUDIT_WINDOW_CHARS
 ) -> list[str]:

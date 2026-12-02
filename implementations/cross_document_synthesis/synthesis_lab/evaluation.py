@@ -8,6 +8,7 @@ from statistics import mean
 from typing import Any
 
 import numpy as np
+from aieng.advanced_rag.corpora.fintrac import item_scores
 from aieng.advanced_rag.evaluation.multihop import exact_match, token_f1
 
 from .corpora import Question
@@ -35,6 +36,10 @@ def span_coverage(question: Question, passage_ids: Iterable[str]) -> tuple[float
     return mean(shares), float(all(share == 1.0 for share in shares))
 
 
+#: Answer scores from required items (decision 10); item recall is primary.
+ITEM_KEYS = ("item_recall", "item_precision", "item_f1", "item_complete")
+
+
 def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, float]:
     """Failures remain in the denominator with zero answer/evidence credit.
 
@@ -44,8 +49,11 @@ def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, flo
     if "answer" in row or "token_f1" not in row:
         prediction = "" if row.get("abstained", True) or row.get("failure") else row["answer"]
         answer_em, answer_f1 = float(exact_match(prediction, question.answers)), token_f1(prediction, question.answers)
+        items = item_scores(prediction, question.items, question.answers) if question.scored_by_items else {}
     else:
         answer_em, answer_f1 = float(row["exact_match"]), float(row["token_f1"])
+        # A compact export stores item scores in place of the answer too.
+        items = {key: float(row[key]) for key in ITEM_KEYS} if question.scored_by_items else {}
     gold = set(question.supporting_ids)
     ranked = row.get("retrieved_ids", []) if not row.get("failure") else []
     generation = set(row.get("generation_ids", [])) if not row.get("failure") else set()
@@ -53,6 +61,7 @@ def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, flo
     result = {
         "exact_match": answer_em,
         "token_f1": answer_f1,
+        **items,
         "generation_recall": len(gold & generation) / len(gold),
         "generation_all_supports": float(gold <= generation),
         "abstained": float(row.get("abstained", True)),
@@ -144,6 +153,8 @@ def paired_comparison(
         "differences": {},
     }
     keys = ["exact_match", "token_f1", "recall_at_5", "generation_all_supports"]
+    if all(q.scored_by_items for q in questions):
+        keys = [*ITEM_KEYS[:3], *keys]
     if all(q.evidence_spans for q in questions):
         keys += ["generation_span_coverage", "generation_all_spans_covered"]
     for key in keys:
