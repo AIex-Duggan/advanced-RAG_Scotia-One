@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +18,9 @@ from .dense_baseline import passage_text
 from .runtime import DEFAULT_CACHE, MODEL, MODEL_REVISION, embeddings, local_embedder, write_json
 
 
+logger = logging.getLogger(__name__)
+
+
 def vector_folder(corpus: Corpus, cache: Path) -> Path:
     """Return where a corpus's document vectors are cached.
 
@@ -26,6 +30,27 @@ def vector_folder(corpus: Corpus, cache: Path) -> Path:
     folder = cache / "vectors" / corpus.name
     chunks = corpus.provenance.get("chunks")
     return folder / chunks if chunks else folder
+
+
+def truncation_report(encoder: Any, texts: Sequence[str]) -> dict[str, Any] | None:
+    """Count passages longer than the encoder's token window.
+
+    A sentence-transformer silently drops tokens past ``max_seq_length``, so a
+    passage over the window is embedded from its beginning only. Returns None
+    when the encoder exposes no tokenizer or window to check against.
+    """
+    limit = getattr(encoder, "max_seq_length", None)
+    tokenizer = getattr(getattr(encoder, "model", None), "tokenizer", None)
+    if not limit or tokenizer is None:
+        return None
+    prompt = getattr(encoder, "document_prompt", "") or ""
+    lengths = [len(ids) for ids in tokenizer([prompt + t for t in texts])["input_ids"]]
+    over = sum(n > limit for n in lengths)
+    if over:
+        logger.warning(
+            "%d of %d passages exceed the %d-token embedder window and are truncated", over, len(texts), limit
+        )
+    return {"token_limit": int(limit), "max_tokens": max(lengths, default=0), "truncated_passages": over}
 
 
 def corpus_vectors(corpus: Corpus, cache: Path) -> tuple[np.ndarray, Any, dict[str, Any]]:
@@ -66,6 +91,8 @@ def corpus_vectors(corpus: Corpus, cache: Path) -> tuple[np.ndarray, Any, dict[s
         write_json(manifest_path, manifest)
     if docs.shape != (len(corpus.passages), 384) or not np.isfinite(docs).all():
         raise ValueError("invalid document vectors")
+    # Recorded in every run report (report["embeddings"]), cached vectors included.
+    manifest = {**manifest, "truncation": truncation_report(encoder, [passage_text(p) for p in corpus.passages])}
     # Cache original queries in memory. Follow-up queries still use this exact encoder.
     vectors = encoder.encode_queries(texts)
     by_text = dict(zip(texts, vectors, strict=True))

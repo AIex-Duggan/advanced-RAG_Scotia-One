@@ -170,3 +170,24 @@ def test_fixed_passage_corpora_keep_their_vector_path(tmp_path):
 
     musique = corpora.Corpus("musique", (), (), {"corpus_sha256": "x"})
     assert vectors.vector_folder(musique, tmp_path) == tmp_path / "vectors" / "musique"
+
+
+def test_truncation_report_counts_passages_over_the_window(caplog):
+    from synthesis_lab.vectors import truncation_report  # noqa: PLC0415
+
+    class Tokenizer:
+        def __call__(self, texts):
+            return {"input_ids": [t.split() for t in texts]}
+
+    class Model:
+        tokenizer = Tokenizer()
+
+    class Encoder:
+        max_seq_length = 3
+        document_prompt = ""
+        model = Model()
+
+    report = truncation_report(Encoder(), ["a b", "a b c", "a b c d e"])
+    assert report == {"token_limit": 3, "max_tokens": 5, "truncated_passages": 1}
+    assert "1 of 3 passages exceed" in caplog.text
+    assert truncation_report(object(), ["a"]) is None
