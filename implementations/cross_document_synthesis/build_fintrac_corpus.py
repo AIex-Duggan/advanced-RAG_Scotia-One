@@ -122,6 +122,11 @@ def main() -> int:
     elif manifest is None:
         print("No manifest yet: rerun with --pin to create fintrac/manifest.json.")
 
+    return _check_questions(snapshot)
+
+
+def _check_questions(snapshot: fintrac.Snapshot) -> int:
+    """Resolve the questions, then check publications, multi-hop gold and answers."""
     questions = fintrac.load_questions(QUESTIONS, snapshot)
     known = {p.slug for p in snapshot.publications}
     unknown = sorted({d for q in questions for d in q.documents} - known)
@@ -130,10 +135,19 @@ def main() -> int:
         return 1
     counts = Counter((q.split, q.category) for q in questions)
     print("Questions resolved:", ", ".join(f"{s}/{c}={n}" for (s, c), n in sorted(counts.items())))
-    multi = [q.question_id for q in questions if q.category == "cross-doc" and len(q.supporting_ids) < 2]
+    multi = [
+        q.question_id
+        for q in questions
+        if q.category in ("cross-doc", "aggregation") and len(set(q.documents)) > 1 and len(q.supporting_ids) < 2
+    ]
     if multi:
-        print(f"Cross-document questions resolving to one passage: {', '.join(multi)}", file=sys.stderr)
+        print(f"Multi-publication questions resolving to one passage: {', '.join(multi)}", file=sys.stderr)
         return 1
+    problems = fintrac.audit_answers(QUESTIONS, snapshot)
+    if problems:
+        print("Answer audit failed:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 1
+    print("Answer audit passed: every span and item answer is backed by its evidence.")
     return 0
 
 
