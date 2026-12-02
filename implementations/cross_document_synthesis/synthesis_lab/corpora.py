@@ -150,7 +150,7 @@ def load_fintrac(
         tuple(snap.passages),
         tuple(Question(q.question_id, q.question, q.answers, q.supporting_ids, q.category) for q in records),
         {
-            "revision": f"{manifest['extraction_version']}+{manifest['parser_version']}@{manifest['fetched_at']}",
+            "revision": f"{manifest['extraction_version']}+{snap.chunks.key}@{manifest['fetched_at']}",
             "questions_sha256": fintrac.questions_sha256(questions_path),
             # Layer 3: the exact passages, so a chunking change gets its own vectors.
             "corpus_sha256": fintrac.corpus_digest(snap),

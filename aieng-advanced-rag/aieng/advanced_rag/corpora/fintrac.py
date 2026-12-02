@@ -45,16 +45,20 @@ from .sources import Licence, cache_dir
 BASE_URL = "https://fintrac-canafe.canada.ca"
 INDEX_URL = f"{BASE_URL}/intel/sintel-eng.json"
 
-#: Bump when chunking changes; passage IDs and the per-document chunk digests
-#: (``Snapshot.digests``, which feed ``corpus_sha256``) depend on it.
-PARSER_VERSION = "fintrac-html-v1"
-
-#: Bump when HTML-to-text extraction changes: :func:`extract_sections` or
-#: :func:`document_text`. The manifest's ``text_sha256`` values depend on it, so
-#: a manifest pinned under another extraction version is refused, never compared.
+#: Layer 2. Bump when HTML-to-text extraction changes: :func:`extract_sections`
+#: or :func:`layout_document`. The manifest's ``text_sha256`` values depend on
+#: it, so a manifest pinned under another extraction version is refused, never
+#: compared. Chunking never touches it.
 EXTRACTION_VERSION = "fintrac-extract-v1"
 
-#: Manifest layout. v2 records a raw HTML and an extracted-text hash per page.
+#: Layer 3. Bump when the chunking algorithm changes (:func:`chunk_document`),
+#: not when a :class:`ChunkConfig` value changes: the config is its own label.
+#: Passages are cut on every read, so nothing stored depends on it; it names
+#: the passages in provenance (:attr:`ChunkConfig.key`).
+CHUNKER_VERSION = "fintrac-chunk-v1"
+
+#: Manifest layout. v2 records a raw HTML and an extracted-text hash per page,
+#: and nothing about chunking.
 MANIFEST_VERSION = 2
 
 #: Passages longer than this are split at line, then sentence, boundaries.
@@ -176,6 +180,11 @@ class ChunkConfig:
     def label(self) -> str:
         """Short name for paths and provenance, such as ``c1500-o0``."""
         return f"c{self.max_chars}-o{self.overlap}"
+
+    @property
+    def key(self) -> str:
+        """Algorithm and config together, such as ``fintrac-chunk-v1/c1500-o0``."""
+        return f"{CHUNKER_VERSION}/{self.label}"
 
 
 #: The chunking every committed result so far used.
@@ -884,16 +893,11 @@ def manifest_from(snapshot: Snapshot) -> dict[str, Any]:
             "only a snapshot extracted from saved raw HTML by the current code can "
             "be pinned; rebuild it with build_fintrac_corpus.py --reextract"
         )
-    counts: dict[str, int] = {}
-    # Informational only, and always for the default chunking, so the
-    # committed manifest does not depend on which config the caller loaded.
-    for p in rechunk(snapshot, DEFAULT_CHUNKS).passages:
-        slug = p.passage_id.split("::")[1]
-        counts[slug] = counts.get(slug, 0) + 1
+    # Layers 1 and 2 only: nothing here depends on the chunk config, so any
+    # config verifies against the same committed manifest.
     return {
         "manifest_version": MANIFEST_VERSION,
         "extraction_version": EXTRACTION_VERSION,
-        "parser_version": PARSER_VERSION,
         "fetched_at": snapshot.fetched_at,
         "raw_fetch": snapshot.raw_fetch,
         "index_url": INDEX_URL,
@@ -901,7 +905,6 @@ def manifest_from(snapshot: Snapshot) -> dict[str, Any]:
         "documents": [
             {
                 **asdict(p),
-                "passages": counts.get(p.slug, 0),
                 "raw_sha256": snapshot.raw_digests[p.slug],
                 "text_sha256": snapshot.text_digests[p.slug],
             }

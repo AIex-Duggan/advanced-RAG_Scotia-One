@@ -1,7 +1,6 @@
 {
  "manifest_version": 2,
  "extraction_version": "fintrac-extract-v1",
- "parser_version": "fintrac-html-v1",
  "fetched_at": "2026-12-02T17:37:22+00:00",
  "raw_fetch": "20261202T173722Z",
  "index_url": "https://fintrac-canafe.canada.ca/intel/sintel-eng.json",
@@ -22,7 +21,6 @@
     "Virtual currency"
    ],
    "published": "2024-05-14",
-   "passages": 21,
    "raw_sha256": "c99722bff51d667609cbbd1b86311ffbcd21c16c353ee26a569ef950848f3a0e",
    "text_sha256": "8252eadc42c713213e4a2cb871b11bbf08f29421b874ec78324328d92b7ea15b"
   },
@@ -36,7 +34,6 @@
     "Money services businesses"
    ],
    "published": "2022-05-05",
-   "passages": 19,
    "raw_sha256": "979ac0afb3b3de08f6ae2230e06a4ce9490c5a749a9ea8b484c269a8c66aa8e8",
    "text_sha256": "83c8a363cc6fa83fdb2edafa95b52fd54eea0a179c559bb2f98bcb37058a38df"
   },
@@ -49,7 +46,6 @@
     "Terrorism"
    ],
    "published": "2018-12-13",
-   "passages": 58,
    "raw_sha256": "8d55d1841ccf1811686d1b449df778eee9e2fe93395bb4cca820dbb07d0e758a",
    "text_sha256": "55cd162e707870d936ebdd46574777be31d0c0fdec756ae64ec2507f00133bb1"
   },
@@ -62,7 +58,6 @@
     "Extortion"
    ],
    "published": "2026-04-23",
-   "passages": 19,
    "raw_sha256": "f5eae250e76533dbf35243df7fed3d535d926d2a9568c1b31652a520292eb517",
    "text_sha256": "883419d8d55d7c32fc81870929461af7aa90b4a94724949be388ab2884b4216f"
   },
@@ -75,7 +70,6 @@
     "Casino/Online gambling"
    ],
    "published": "2024-01-18",
-   "passages": 23,
    "raw_sha256": "fb600ee6048f8b3cbd29821d743c3ea27ef97a28eeac5f496d49eff20e60363b",
    "text_sha256": "c8a993c396e2c01e19076f7b9f14a7cb0e434ea91867b05de976bb2628170e4d"
   },
@@ -88,7 +82,6 @@
     "Terrorism"
    ],
    "published": "2021-06-15",
-   "passages": 10,
    "raw_sha256": "016a201b98a60fdda4ad82ea16fe598e9a83d0ec28c4a40f5132f01094845a10",
    "text_sha256": "782c63367310d5120dfce0738767b75c85045c60c549b205e22a8c341bcd1b59"
   },
@@ -102,7 +95,6 @@
     "Sanctions evasion"
    ],
    "published": "2024-10-23",
-   "passages": 16,
    "raw_sha256": "6e44e6ececb98be7853c7399efa0f788c40b244c0dece01112bb200cfa76c842",
    "text_sha256": "a19ba780093c658137fc01a016b5f128db8b41bab131bbd24a529341183f5f02"
   },
@@ -115,7 +107,6 @@
     "Sanctions evasion"
    ],
    "published": "2025-07-11",
-   "passages": 32,
    "raw_sha256": "17be16fe3e44a5271f007bfba390948a6f97d70ae43e5734dc213c30b7567d49",
    "text_sha256": "ce4dd0d73eff6d182b4c4211106a2b0c820947acb2ffd3883ed7af7f02c51955"
   },
@@ -128,7 +119,6 @@
     "Sanctions evasion"
    ],
    "published": "2022-03-24",
-   "passages": 13,
    "raw_sha256": "3100fe632ae8caf8ceb939ea22e55e8a571958f5bc7d0e6d8dd557c71451b378",
    "text_sha256": "a5fa09e80522f271e52d7fc925f031b576094489c2fe565262202cf44ac69e37"
   },
@@ -141,7 +131,6 @@
     "Sanctions evasion"
    ],
    "published": "2024-06-25",
-   "passages": 18,
    "raw_sha256": "a42b3ee2f577ce8b69cbf1810b106c483e2e7ba40c9f7809b8e8f882958d04ab",
    "text_sha256": "af8c9b7d2e47a36ff4f76dcaae93ee239fc5327de9814fad3cd317b27818db09"
   },
@@ -154,7 +143,6 @@
     "Human trafficking"
    ],
    "published": "2026-05-28",
-   "passages": 23,
    "raw_sha256": "0cc2e3b3e8571963404fcf89f874d937042c6ed17433c451bad80aa6334e6b39",
    "text_sha256": "cb140cd5ca7847328a9030f45fcdb7c0ed3c5a21ea96cdafcdac3ac33f276428"
   },
@@ -167,7 +155,6 @@
     "Drugs"
    ],
    "published": "2022-09-28",
-   "passages": 17,
    "raw_sha256": "e7fb378c57221e2f49a15ea9a67c3ec41f78709268756769881d6019b6200fdc",
    "text_sha256": "4316646d7672b0ac6b5699c3440a1c93526f8cf02e790b709e0f8e699e09714f"
   },
@@ -181,7 +168,6 @@
     "Casino/Online gambling"
    ],
    "published": "2019-12-10",
-   "passages": 12,
    "raw_sha256": "eec23c6e69f0c61c70fd8ecdf1ec926b86c50afd2a6e89f69a210005f59f32da",
    "text_sha256": "c6c17a73d0394d4fba48813eb2e276e880189cb93ba1abf1a485dfa4c2a48847"
   },
@@ -194,7 +180,6 @@
     "Fraud"
    ],
    "published": "2020-07-16",
-   "passages": 10,
    "raw_sha256": "6c73e36646ddb4d8f069a791bc3133378b6ef2674a47ac2bdc4e754308a363ab",
    "text_sha256": "8748da8aa5aa055c95466df942550db7f1e786de638ffb9655dc99f2ead3cd7f"
   },
@@ -207,7 +192,6 @@
     "Precious metals and precious stones"
    ],
    "published": "2019-07-24",
-   "passages": 17,
    "raw_sha256": "5217ac97c64b3bcbc6c18ff1f281710fd7afed864e3e52530eb18f914d8ba357",
    "text_sha256": "62e56d5e82aaf1d6da582cce6d2e926ce355bc881d94e3f88c7a2aae63b5fc97"
   },
@@ -220,7 +204,6 @@
     "Child exploitation"
    ],
    "published": "2025-11-27",
-   "passages": 26,
    "raw_sha256": "5ccf5f4045f5d2afdf22297288f9f4b452789617fd65b695bcc3092662ea5f25",
    "text_sha256": "97fca178911707cba16ae64a36dd0b686d87c2f679e8961941a6ba00f029af71"
   },
@@ -233,7 +216,6 @@
     "Drugs"
    ],
    "published": "2025-01-23",
-   "passages": 43,
    "raw_sha256": "9feccc0bea4f5dec10563bb5826c3e03dc7098e72cdba89ccca5efa7481f3bd7",
    "text_sha256": "48ee3373bfb081b9e22a00411823760624f882307af4f514e4670a777ab18113"
   },
@@ -246,7 +228,6 @@
     "Underground banking"
    ],
    "published": "2023-07-25",
-   "passages": 22,
    "raw_sha256": "9d7c854881a203102dbb1422bcd8536052ca44091e6c67cdd010aa7cb207cda9",
    "text_sha256": "d0f373a4392d1399517a18d7b09caca54c976f4a531c15b68ce9f9af9558b29b"
   },
@@ -259,7 +240,6 @@
     "Sanctions evasion"
    ],
    "published": "2017-12-12",
-   "passages": 12,
    "raw_sha256": "41da8adef4492ce5c2ec28186a752a9bbe473b3697b358fb84452532d1bd7dc1",
    "text_sha256": "69dd1598b7ca2bc1a4eb44ba2a41f879f57ca687c8174fc3a55682e72d889173"
   },
@@ -272,7 +252,6 @@
     "Human trafficking"
    ],
    "published": "2016-11-28",
-   "passages": 13,
    "raw_sha256": "172a50ab80d4ecbc75b5e5a60b6aa1b3d30b2942953df2e8e2c73e516eb41143",
    "text_sha256": "e87aa25a2c6d5724369ed3e9b8cc86938bbc5bf06f53ae7e6d792461f49b80ea"
   },
@@ -285,7 +264,6 @@
     "Human trafficking"
    ],
    "published": "2021-07-30",
-   "passages": 33,
    "raw_sha256": "421c955be612e27d85ede92f5e1bb2a2ff6d67baa628d5aa6f52e01e3433ffde",
    "text_sha256": "99e05716ef3665301e5421bc1ff0616ffde00914148d0205a928a65136c1d897"
   },
@@ -299,7 +277,6 @@
     "Money services businesses"
    ],
    "published": "2018-07-18",
-   "passages": 10,
    "raw_sha256": "9e03f5f7b8c61f63a327c7903cf2325a853cb66b8041d4de70a09028972b10f8",
    "text_sha256": "5f141ad7a3e3ec20886912174b3dc9dfafb6c0de0eb86e57294d655c561c0635"
   },
@@ -312,7 +289,6 @@
     "Wildlife crime"
    ],
    "published": "2023-01-31",
-   "passages": 22,
    "raw_sha256": "195b6340e4396e4683fef50df4b98265f8e3d28a18acf0c09fb05808710929a2",
    "text_sha256": "5bed716473f78155e2461a8a2566191425d0fa17959e3cc329eb9cd5da7aad28"
   },
@@ -325,7 +301,6 @@
     "Real estate"
    ],
    "published": "2016-11-14",
-   "passages": 23,
    "raw_sha256": "4d1ab00540020357bfa293c21d42976ef0bdc36b9cedcf7bb842f0f36c889b3e",
    "text_sha256": "c8022c675ff49bc12449a8096872d038248df7b8ba34ff15eb7c575c9b4d48f7"
   },
@@ -338,7 +313,6 @@
     "Fraud"
    ],
    "published": "2019-04-09",
-   "passages": 9,
    "raw_sha256": "bec191cae051350c63ea474065c9ab50b92ded5af9449657fd2967850b4e1c35",
    "text_sha256": "fa00d18ff95ea1039ae6a9416375224a06b957ff81343f092f83626259accd9e"
   },
@@ -351,7 +325,6 @@
     "Terrorism"
    ],
    "published": "2022-12-15",
-   "passages": 22,
    "raw_sha256": "b6d6fa6fd188e5be0dabdfc35ec8bce111fb755af3c5cddf0bb2ff0ef95573ad",
    "text_sha256": "1c272a639c535b5c2ded854863c572a5d00d5c064ae46a4e92cd50981e85d77e"
   },
@@ -365,7 +338,6 @@
     "Real estate"
    ],
    "published": "2024-08-01",
-   "passages": 21,
    "raw_sha256": "33b34c00bc65c164f1ecc39c6487a52c210b720f6a03e918257996f3aeb61e98",
    "text_sha256": "725c6e7f2698a3f010a90fbcd1a6cb8aa0267465b097e65c28ee7750635e0395"
   }

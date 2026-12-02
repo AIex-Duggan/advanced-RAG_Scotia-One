@@ -167,7 +167,7 @@ def test_snapshot_round_trip_and_manifest(tmp_path):
     manifest = fintrac.manifest_from(snap)
     assert manifest["manifest_version"] == 2
     [doc] = manifest["documents"]
-    assert doc["passages"] == len(snap.passages)
+    assert "passages" not in doc and "parser_version" not in manifest
     assert doc["raw_sha256"] == hashlib.sha256(PAGE.encode()).hexdigest()
     assert doc["text_sha256"] == snap.text_digests["operation/demo"]
     # The manifest is committed, so it must carry no article text.
@@ -458,6 +458,26 @@ def test_overlap_still_covers_every_line(tmp_path):
     for section in snap.documents["operation/demo"].sections:
         for start, end in section.lines:
             assert any(s <= start and end <= e for s, e in covered)
+
+
+def test_changing_chunk_size_leaves_layers_1_and_2_unchanged(tmp_path):
+    snap = _snapshot(tmp_path)
+    manifest = fintrac.manifest_from(snap)
+    for config in (fintrac.ChunkConfig(80), fintrac.ChunkConfig(200, 50)):
+        chunked = fintrac.rechunk(snap, config)
+        assert chunked.passages != snap.passages
+        assert chunked.extraction_version == fintrac.EXTRACTION_VERSION
+        assert chunked.text_digests == snap.text_digests
+        assert chunked.raw_digests == snap.raw_digests
+        # The committed manifest is the same for every config, and verifies it.
+        assert fintrac.manifest_from(chunked) == manifest
+        assert fintrac.check_against_manifest(chunked, manifest).drift == []
+
+
+def test_chunk_labels_name_algorithm_and_config():
+    config = fintrac.ChunkConfig(500, 100)
+    assert config.key == f"{fintrac.CHUNKER_VERSION}/c500-o100"
+    assert fintrac.CHUNKER_VERSION != fintrac.EXTRACTION_VERSION
 
 
 def test_chunk_config_rejects_impossible_values():

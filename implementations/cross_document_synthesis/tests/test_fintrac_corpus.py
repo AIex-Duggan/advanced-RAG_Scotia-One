@@ -94,3 +94,7 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     assert [p.text for p in everything.passages] == ["\n".join(lines)]
     assert [p.text for p in small.passages] == list(lines)
     assert small.provenance["corpus_sha256"] != everything.provenance["corpus_sha256"]
+    assert "/c40-o0@" in small.provenance["revision"]
+    assert everything.provenance["revision"].startswith(
+        f"{fintrac.EXTRACTION_VERSION}+{fintrac.CHUNKER_VERSION}/c1500-o0@"
+    )
