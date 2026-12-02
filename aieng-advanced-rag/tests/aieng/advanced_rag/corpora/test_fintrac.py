@@ -4,6 +4,7 @@ Fixtures imitate the Web Experience Toolkit markup the live pages use, with
 invented text, so the tests need no network and carry no publication content.
 """
 
+import dataclasses
 import hashlib
 import json
 
@@ -158,11 +159,22 @@ def test_snapshot_round_trip_and_manifest(tmp_path):
     again = fintrac.read_snapshot(path)
     assert again.passages == snap.passages and again.digests == snap.digests
     assert again.raw_fetch == snap.raw_fetch is not None
+    assert (
+        again.raw_digests == snap.raw_digests
+        and again.text_digests == snap.text_digests
+    )
+    assert again.extraction_version == fintrac.EXTRACTION_VERSION
     manifest = fintrac.manifest_from(snap)
-    assert manifest["documents"][0]["passages"] == len(snap.passages)
+    assert manifest["manifest_version"] == 2
+    [doc] = manifest["documents"]
+    assert doc["passages"] == len(snap.passages)
+    assert doc["raw_sha256"] == hashlib.sha256(PAGE.encode()).hexdigest()
+    assert doc["text_sha256"] == snap.text_digests["operation/demo"]
     # The manifest is committed, so it must carry no article text.
     assert "Phantom apples" not in json.dumps(manifest)
-    assert fintrac.check_against_manifest(snap, manifest) == []
+    assert fintrac.check_against_manifest(snap, manifest) == fintrac.ManifestCheck(
+        [], []
+    )
 
 
 def test_manifest_drift_is_refused_unless_allowed(tmp_path):
@@ -171,17 +183,15 @@ def test_manifest_drift_is_refused_unless_allowed(tmp_path):
     manifest["documents"][0]["text_sha256"] = "0" * 64
     with pytest.raises(ValueError, match="changed"):
         fintrac.check_against_manifest(snap, manifest)
-    assert fintrac.check_against_manifest(snap, manifest, allow_drift=True) == [
-        "operation/demo"
-    ]
+    check = fintrac.check_against_manifest(snap, manifest, allow_drift=True)
+    assert check.drift == ["operation/demo"]
 
 
 def _drifted(snap: fintrac.Snapshot) -> fintrac.Snapshot:
-    return fintrac.Snapshot(
-        "2026-12-03T09:30:00+00:00",
-        snap.publications,
-        snap.passages,
-        dict.fromkeys(snap.digests, "f" * 64),
+    return dataclasses.replace(
+        snap,
+        fetched_at="2026-12-03T09:30:00+00:00",
+        text_digests=dict.fromkeys(snap.text_digests, "f" * 64),
     )
 
 
@@ -197,7 +207,7 @@ def test_drifted_fetch_leaves_the_cached_snapshot_intact(tmp_path):
     assert not staged.accepted and staged.drift == ["operation/demo"]
     assert path.read_bytes() == before
     assert staged.path == tmp_path / "snapshot.drift-20261203T093000Z.json"
-    assert fintrac.read_snapshot(staged.path).digests["operation/demo"] == "f" * 64
+    assert fintrac.read_snapshot(staged.path).text_digests["operation/demo"] == "f" * 64
     assert sorted(p.name for p in tmp_path.glob("*.json")) == [
         "snapshot.drift-20261203T093000Z.json",
         "snapshot.json",
@@ -222,12 +232,12 @@ def test_pin_or_first_build_accepts_any_fetch(tmp_path):
     assert fintrac.stage_snapshot(_drifted(snap), tmp_path / "new.json", None).accepted
 
 
-def test_parser_mismatch_keeps_the_fetch_and_the_cache(tmp_path):
+def test_version_mismatch_keeps_the_fetch_and_the_cache(tmp_path):
     snap = _snapshot(tmp_path)
-    manifest = {**fintrac.manifest_from(snap), "parser_version": "old"}
+    manifest = {**fintrac.manifest_from(snap), "extraction_version": "old"}
     path = tmp_path / "snapshot.json"
     path.write_text("pinned")
-    with pytest.raises(ValueError, match="parser version"):
+    with pytest.raises(ValueError, match="not comparable"):
         fintrac.stage_snapshot(snap, path, manifest)
     assert path.read_text() == "pinned"
     assert fintrac.drift_path(path, snap.fetched_at).exists()
@@ -281,6 +291,93 @@ def test_a_new_fetch_never_touches_an_earlier_raw_fetch(tmp_path):
     assert second.raw_fetch != first.raw_fetch
     assert {p: p.read_bytes() for p in first_dir.rglob("*") if p.is_file()} == before
     assert second.digests != first.digests
+
+
+# Manifest v2: the cases in decision 1 of the rework plan.
+
+
+def _refetch(tmp_path, page: str) -> fintrac.Snapshot:
+    return fintrac.build_snapshot(
+        tmp_path / "raw",
+        download=_pages(page).__getitem__,
+        delay_seconds=0,
+        slugs={"operation/demo"},
+    )
+
+
+def test_document_text_is_one_string_per_page():
+    title, sections = fintrac.extract_sections(PAGE)
+    text = fintrac.document_text(title, sections)
+    assert text.startswith("Operational alert: Invented fraud\n\nReference number")
+    assert "\n\n## Project Pomme\nProject Pomme is led by" in text
+    assert "## Overview" not in text and "Footnote text" not in text
+
+
+def test_raw_only_change_is_a_notice_not_drift(tmp_path):
+    pinned = _snapshot(tmp_path)
+    manifest = fintrac.manifest_from(pinned)
+    path = tmp_path / "snapshot.json"
+    fintrac.write_snapshot(pinned, path)
+    # Navigation and page details are dropped by extraction.
+    template = PAGE.replace("Menu text", "New menu text").replace(
+        "2030-01-03", "2030-02-01"
+    )
+    staged = fintrac.stage_snapshot(_refetch(tmp_path, template), path, manifest)
+    assert staged.accepted and staged.drift == []
+    assert staged.raw_changed == ["operation/demo"]
+
+
+def test_text_change_blocks_even_with_the_same_raw_template(tmp_path):
+    pinned = _snapshot(tmp_path)
+    manifest = fintrac.manifest_from(pinned)
+    path = tmp_path / "snapshot.json"
+    fintrac.write_snapshot(pinned, path)
+    before = path.read_bytes()
+    edited = PAGE.replace("three provinces", "four provinces")
+    staged = fintrac.stage_snapshot(_refetch(tmp_path, edited), path, manifest)
+    assert not staged.accepted and staged.drift == ["operation/demo"]
+    assert staged.raw_changed == [] and path.read_bytes() == before
+
+
+def test_extraction_version_change_refuses_to_compare(tmp_path, monkeypatch):
+    snap = _snapshot(tmp_path)
+    manifest = fintrac.manifest_from(snap)
+    monkeypatch.setattr(fintrac, "EXTRACTION_VERSION", "fintrac-extract-v2")
+    again = fintrac.snapshot_from_raw(tmp_path / "raw" / snap.raw_fetch)
+    # Same raw input, new extraction code: the hashes must not be compared.
+    assert again.raw_digests == snap.raw_digests
+    with pytest.raises(ValueError, match="--reextract"):
+        fintrac.check_against_manifest(again, manifest, allow_drift=True)
+    # After re-extracting, re-pinning records the new version.
+    assert fintrac.manifest_from(again)["extraction_version"] == "fintrac-extract-v2"
+
+
+def test_v1_manifest_and_pre_v2_snapshot_are_refused(tmp_path):
+    snap = _snapshot(tmp_path)
+    v1 = {
+        k: v for k, v in fintrac.manifest_from(snap).items() if k != "manifest_version"
+    }
+    with pytest.raises(ValueError, match="re-pin"):
+        fintrac.check_against_manifest(snap, v1)
+    old = dataclasses.replace(
+        snap, raw_digests={}, text_digests={}, extraction_version=None
+    )
+    with pytest.raises(ValueError, match="--reextract"):
+        fintrac.check_against_manifest(old, fintrac.manifest_from(snap))
+    with pytest.raises(ValueError, match="--reextract"):
+        fintrac.manifest_from(old)
+
+
+def test_added_or_missing_publications_are_drift(tmp_path):
+    snap = _snapshot(tmp_path)
+    manifest = fintrac.manifest_from(snap)
+    gone = {**manifest["documents"][0], "slug": "bulletins/gone"}
+    with_extra = {**manifest, "documents": [*manifest["documents"], gone]}
+    check = fintrac.check_against_manifest(snap, with_extra, allow_drift=True)
+    assert check.drift == ["bulletins/gone"]
+    without = {**manifest, "documents": []}
+    check = fintrac.check_against_manifest(snap, without, allow_drift=True)
+    assert check.drift == ["operation/demo"]
 
 
 def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):

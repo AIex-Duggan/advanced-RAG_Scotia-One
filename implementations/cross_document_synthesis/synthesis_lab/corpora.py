@@ -131,15 +131,15 @@ def load_fintrac(name: str, *, snapshot: Path | None = None, allow_drift: bool =
     questions_path = FINTRAC_DIR / "questions.json"
     split = FINTRAC_SPLITS[name]
     records = fintrac.load_questions(questions_path, snap.passages, split=split, include_null=False)
-    pinned = "".join(f"{d['slug']}:{d['text_sha256']};" for d in manifest["documents"])
     return Corpus(
         name,
         tuple(snap.passages),
         tuple(Question(q.question_id, q.question, q.answers, q.supporting_ids, q.category) for q in records),
         {
-            "revision": f"{manifest['parser_version']}@{manifest['fetched_at']}",
+            "revision": f"{manifest['extraction_version']}+{manifest['parser_version']}@{manifest['fetched_at']}",
             "questions_sha256": fintrac.questions_sha256(questions_path),
-            "corpus_sha256": hashlib.sha256(pinned.encode()).hexdigest(),
+            # Layer 3: the exact passages, so a chunking change gets its own vectors.
+            "corpus_sha256": fintrac.corpus_digest(snap),
             "split": split or "all",
             "licence": fintrac.FINTRAC_LICENCE.name,
         },

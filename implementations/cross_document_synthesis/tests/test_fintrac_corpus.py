@@ -64,8 +64,15 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     (folder / "questions.json").write_text(json.dumps({"version": "t", "questions": rows}))
     publication = fintrac.Publication("operation/demo", "u", "Demo", "Operational alert", ("Fraud",), "2030-01-01")
     passages = [Passage("fintrac::operation/demo::000", "Demo", "Project Pomme tracks orchard layering.")]
-    snap = fintrac.Snapshot("2030-01-02T00:00:00+00:00", [publication], passages, {})
-    snap.digests["operation/demo"] = fintrac.document_digest(passages)
+    snap = fintrac.Snapshot(
+        "2030-01-02T00:00:00+00:00",
+        [publication],
+        passages,
+        {"operation/demo": fintrac.document_digest(passages)},
+        raw_digests={"operation/demo": "a" * 64},
+        text_digests={"operation/demo": "b" * 64},
+        extraction_version=fintrac.EXTRACTION_VERSION,
+    )
     fintrac.write_snapshot(snap, tmp_path / "snapshot.json")
     (folder / "manifest.json").write_text(json.dumps(fintrac.manifest_from(snap)))
     monkeypatch.setattr(corpora, "FINTRAC_DIR", folder)

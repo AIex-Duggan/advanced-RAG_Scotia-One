@@ -4,8 +4,8 @@
 The pages are Crown copyright, reusable for non-commercial purposes with
 attribution; commercial redistribution needs permission. The snapshot (article
 text) is written to the local corpus cache only. ``fintrac/manifest.json``
-(metadata and per-document digests, no text) and ``fintrac/questions.json`` are
-the committed pieces.
+(metadata, raw HTML and extracted-text hashes per page, no text) and
+``fintrac/questions.json`` are the committed pieces.
 
 Examples
 --------
@@ -42,6 +42,11 @@ from aieng.advanced_rag.corpora import fintrac
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "fintrac" / "manifest.json"
 QUESTIONS = HERE / "fintrac" / "questions.json"
+
+
+def _report_raw_only(slugs: list[str]) -> None:
+    if slugs:
+        print(f"Notice: raw HTML changed but the extracted text did not (template or page details): {', '.join(slugs)}")
 
 
 def _extract(args: argparse.Namespace, path: Path) -> fintrac.Snapshot | None:
@@ -84,13 +89,19 @@ def main() -> int:
     if args.offline:
         snapshot = fintrac.read_snapshot(path)
         if manifest is not None and not args.pin:
-            drift = fintrac.check_against_manifest(snapshot, manifest, allow_drift=args.allow_drift)
-            print("Matches the pinned manifest." if not drift else f"Changed since pinning: {', '.join(drift)}")
+            check = fintrac.check_against_manifest(snapshot, manifest, allow_drift=args.allow_drift)
+            _report_raw_only(check.raw_changed)
+            print(
+                "Matches the pinned manifest."
+                if not check.drift
+                else f"Changed since pinning: {', '.join(check.drift)}"
+            )
     else:
         snapshot = _extract(args, path)
         if snapshot is None:
             return 1
         staged = fintrac.stage_snapshot(snapshot, path, manifest, pin=args.pin)
+        _report_raw_only(staged.raw_changed)
         if staged.accepted:
             print(f"Wrote {len(snapshot.passages)} passages from {len(snapshot.publications)} publications to {path}")
             if manifest is not None and not args.pin:

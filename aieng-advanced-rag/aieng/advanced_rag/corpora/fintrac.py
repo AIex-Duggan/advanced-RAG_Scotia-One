@@ -44,8 +44,17 @@ from .sources import Licence, cache_dir
 BASE_URL = "https://fintrac-canafe.canada.ca"
 INDEX_URL = f"{BASE_URL}/intel/sintel-eng.json"
 
-#: Bump when extraction or chunking changes; passage IDs and digests depend on it.
+#: Bump when chunking changes; passage IDs and the per-document chunk digests
+#: (``Snapshot.digests``, which feed ``corpus_sha256``) depend on it.
 PARSER_VERSION = "fintrac-html-v1"
+
+#: Bump when HTML-to-text extraction changes: :func:`extract_sections` or
+#: :func:`document_text`. The manifest's ``text_sha256`` values depend on it, so
+#: a manifest pinned under another extraction version is refused, never compared.
+EXTRACTION_VERSION = "fintrac-extract-v1"
+
+#: Manifest layout. v2 records a raw HTML and an extracted-text hash per page.
+MANIFEST_VERSION = 2
 
 #: Passages longer than this are split at line, then sentence, boundaries.
 MAX_PASSAGE_CHARS = 1500
@@ -148,6 +157,13 @@ class Snapshot:
     #: Name of the raw fetch directory (under ``raw/`` beside the snapshot)
     #: this was extracted from; None for snapshots built before raw HTML was kept.
     raw_fetch: str | None = None
+    #: Layer 1: SHA-256 of each page's raw HTML bytes, by slug.
+    raw_digests: dict[str, str] = field(default_factory=dict)
+    #: Layer 2: SHA-256 of each page's :func:`document_text`, by slug.
+    text_digests: dict[str, str] = field(default_factory=dict)
+    #: :data:`EXTRACTION_VERSION` that produced ``text_digests``; None when the
+    #: snapshot predates layer 2 hashes.
+    extraction_version: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +338,22 @@ def extract_sections(html: str) -> tuple[str, list[Section]]:
     if not title or not sections:
         raise ValueError("page has no <main> heading or content")
     return title, sections
+
+
+def document_text(page_title: str, sections: Sequence[Section]) -> str:
+    """Return a page's extracted text as one string: layer 2, before chunking.
+
+    The page title is the first line. Each section follows after a blank line,
+    headed by ``## <heading>`` except the untitled "Overview" section, with one
+    extracted line per line. Its SHA-256 is the page's ``text_sha256``; changing
+    this layout changes every hash, so it requires an :data:`EXTRACTION_VERSION`
+    bump.
+    """
+    blocks = [page_title]
+    for section in sections:
+        head = [] if section.heading == "Overview" else [f"## {section.heading}"]
+        blocks.append("\n".join([*head, *section.lines]))
+    return "\n\n".join(blocks) + "\n"
 
 
 def _split_long(line: str, limit: int) -> list[str]:
@@ -512,6 +544,8 @@ def snapshot_from_raw(raw_dir: Path) -> Snapshot:
     publications: list[Publication] = []
     passages: list[Passage] = []
     digests: dict[str, str] = {}
+    raw_digests: dict[str, str] = {}
+    text_digests: dict[str, str] = {}
     for page in record["pages"]:
         path = raw_page_path(raw_dir, page["slug"])
         if not path.exists():
@@ -523,9 +557,21 @@ def snapshot_from_raw(raw_dir: Path) -> Snapshot:
         page_title, sections = extract_sections(html.decode("utf-8", errors="replace"))
         chunked = chunk_sections(publication, page_title, sections)
         digests[publication.slug] = document_digest(chunked)
+        raw_digests[publication.slug] = page["sha256"]
+        text = document_text(page_title, sections)
+        text_digests[publication.slug] = _sha256(text.encode())
         publications.append(publication)
         passages.extend(chunked)
-    return Snapshot(record["fetched_at"], publications, passages, digests, raw_dir.name)
+    return Snapshot(
+        record["fetched_at"],
+        publications,
+        passages,
+        digests,
+        raw_dir.name,
+        raw_digests,
+        text_digests,
+        EXTRACTION_VERSION,
+    )
 
 
 def build_snapshot(
@@ -559,6 +605,9 @@ def write_snapshot(snapshot: Snapshot, path: Path) -> None:
         "passages": [asdict(p) for p in snapshot.passages],
         "digests": snapshot.digests,
         "raw_fetch": snapshot.raw_fetch,
+        "raw_digests": snapshot.raw_digests,
+        "text_digests": snapshot.text_digests,
+        "extraction_version": snapshot.extraction_version,
     }
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -581,46 +630,122 @@ def read_snapshot(path: Path) -> Snapshot:
         passages,
         payload["digests"],
         payload.get("raw_fetch"),
+        payload.get("raw_digests", {}),
+        payload.get("text_digests", {}),
+        payload.get("extraction_version"),
     )
 
 
+def corpus_digest(snapshot: Snapshot) -> str:
+    """Return one SHA-256 over every document's chunk digest (layer 3).
+
+    It changes whenever any passage ID, title or text changes, so it names the
+    exact passages a vector index was built from.
+    """
+    joined = "".join(f"{slug}:{d};" for slug, d in sorted(snapshot.digests.items()))
+    return _sha256(joined.encode())
+
+
 def manifest_from(snapshot: Snapshot) -> dict[str, Any]:
-    """Return the committable manifest: metadata and digests, no article text."""
+    """Return the committable manifest v2: metadata and hashes, no article text.
+
+    Each document records its raw HTML hash (layer 1) and extracted-text hash
+    (layer 2). Only the layer 2 hash decides drift; see
+    :func:`check_against_manifest`.
+    """
+    if snapshot.extraction_version != EXTRACTION_VERSION or not snapshot.raw_digests:
+        raise ValueError(
+            "only a snapshot extracted from saved raw HTML by the current code can "
+            "be pinned; rebuild it with build_fintrac_corpus.py --reextract"
+        )
     counts: dict[str, int] = {}
     for p in snapshot.passages:
         slug = p.passage_id.split("::")[1]
         counts[slug] = counts.get(slug, 0) + 1
     return {
+        "manifest_version": MANIFEST_VERSION,
+        "extraction_version": EXTRACTION_VERSION,
         "parser_version": PARSER_VERSION,
         "fetched_at": snapshot.fetched_at,
+        "raw_fetch": snapshot.raw_fetch,
         "index_url": INDEX_URL,
         "licence": asdict(FINTRAC_LICENCE),
         "documents": [
             {
                 **asdict(p),
                 "passages": counts.get(p.slug, 0),
-                "text_sha256": snapshot.digests[p.slug],
+                "raw_sha256": snapshot.raw_digests[p.slug],
+                "text_sha256": snapshot.text_digests[p.slug],
             }
             for p in snapshot.publications
         ],
     }
 
 
+@dataclass(frozen=True)
+class ManifestCheck:
+    """How a snapshot compares with the pinned manifest.
+
+    Attributes
+    ----------
+    drift : list of str
+        Slugs whose extracted text (layer 2) differs from the manifest, plus
+        slugs added to or missing from the index. These block a build.
+    raw_changed : list of str
+        Slugs whose raw HTML changed while the extracted text did not: template,
+        navigation or "Date modified" edits. Reported, never blocking.
+    """
+
+    drift: list[str]
+    raw_changed: list[str]
+
+
 def check_against_manifest(
     snapshot: Snapshot, manifest: dict[str, Any], *, allow_drift: bool = False
-) -> list[str]:
-    """Return the slugs whose extracted text differs from the manifest.
+) -> ManifestCheck:
+    """Compare a snapshot's layer 1 and layer 2 hashes with the manifest.
 
-    Raises unless ``allow_drift``: a changed page can silently invalidate answers.
+    Only layer 2 decides drift: raw HTML changes on every template edit, so a
+    raw-only change is reported in ``raw_changed`` and passes.
+
+    Raises
+    ------
+    ValueError
+        When the manifest is not v2, was pinned under another
+        :data:`EXTRACTION_VERSION` (its text hashes cannot be compared: re-extract
+        offline and re-pin), or the snapshot has no layer 2 hashes. Also on drift,
+        unless ``allow_drift``: a changed page can silently invalidate answers.
     """
-    if manifest.get("parser_version") != PARSER_VERSION:
+    if manifest.get("manifest_version") != MANIFEST_VERSION:
         raise ValueError(
-            "manifest was written by a different parser version; re-pin it"
+            f"manifest is not version {MANIFEST_VERSION}; re-pin it with "
+            "build_fintrac_corpus.py --reextract --pin"
         )
-    pinned = {d["slug"]: d["text_sha256"] for d in manifest["documents"]}
+    if manifest["extraction_version"] != EXTRACTION_VERSION:
+        raise ValueError(
+            f"manifest was pinned under extraction {manifest['extraction_version']!r} "
+            f"but the code is {EXTRACTION_VERSION!r}; text hashes are not comparable. "
+            "Re-extract offline with build_fintrac_corpus.py --reextract, check the "
+            "questions still resolve, then re-pin with --pin."
+        )
+    if snapshot.extraction_version != EXTRACTION_VERSION or not snapshot.text_digests:
+        raise ValueError(
+            "the snapshot has no extracted-text hashes from the current extraction "
+            "code; rebuild it with build_fintrac_corpus.py --reextract"
+        )
+    pinned_text = {d["slug"]: d["text_sha256"] for d in manifest["documents"]}
+    pinned_raw = {d["slug"]: d["raw_sha256"] for d in manifest["documents"]}
+    text = snapshot.text_digests
     drift = sorted(
-        {s for s in pinned if snapshot.digests.get(s) != pinned[s]}
-        | (set(snapshot.digests) - set(pinned))
+        {s for s in pinned_text if text.get(s) != pinned_text[s]}
+        | (set(text) - set(pinned_text))
+    )
+    raw_changed = sorted(
+        s
+        for s in pinned_raw
+        if s not in drift
+        and s in snapshot.raw_digests
+        and snapshot.raw_digests[s] != pinned_raw[s]
     )
     if drift and not allow_drift:
         raise ValueError(
@@ -628,7 +753,7 @@ def check_against_manifest(
             + ", ".join(drift)
             + ". Re-check the affected questions, then re-pin with build_fintrac_corpus.py --pin."
         )
-    return drift
+    return ManifestCheck(drift, raw_changed)
 
 
 @dataclass(frozen=True)
@@ -644,11 +769,14 @@ class StagedSnapshot:
         True when the fetch replaced the cached snapshot.
     drift : list of str
         Slugs whose extracted text differs from the manifest.
+    raw_changed : list of str
+        Slugs whose raw HTML changed but whose extracted text did not.
     """
 
     path: Path
     accepted: bool
     drift: list[str]
+    raw_changed: list[str] = field(default_factory=list)
 
 
 def drift_path(path: Path, fetched_at: str) -> Path:
@@ -668,32 +796,34 @@ def stage_snapshot(
 
     The fetch is written to a staging file beside ``path`` first. It replaces
     ``path`` (atomically) when ``pin`` is set, when there is no manifest yet,
-    or when its digests match ``manifest``. Otherwise it is moved to
-    :func:`drift_path` and ``path`` is left untouched, so a routine verify run
-    can never overwrite the only copy of the pinned text.
+    or when its extracted text matches ``manifest`` (a raw-only change still
+    matches). Otherwise it is moved to :func:`drift_path` and ``path`` is left
+    untouched, so a routine verify run can never overwrite the only copy of
+    the pinned text.
 
     Raises
     ------
     ValueError
-        When the manifest comes from a different parser version. The fetch is
-        still kept at the drift path before the error propagates.
+        When :func:`check_against_manifest` refuses to compare (manifest or
+        extraction version mismatch). The fetch is still kept at the drift path
+        before the error propagates.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(f"{path.stem}.staging{path.suffix}")
     write_snapshot(snapshot, staging)
-    drift: list[str] = []
+    check = ManifestCheck([], [])
     try:
         if not pin and manifest is not None:
-            drift = check_against_manifest(snapshot, manifest, allow_drift=True)
+            check = check_against_manifest(snapshot, manifest, allow_drift=True)
     except ValueError:
         staging.replace(drift_path(path, snapshot.fetched_at))
         raise
-    if drift:
+    if check.drift:
         kept = drift_path(path, snapshot.fetched_at)
         staging.replace(kept)
-        return StagedSnapshot(kept, False, drift)
+        return StagedSnapshot(kept, False, check.drift, check.raw_changed)
     staging.replace(path)
-    return StagedSnapshot(path, True, [])
+    return StagedSnapshot(path, True, [], check.raw_changed)
 
 
 # ---------------------------------------------------------------------------
