@@ -157,7 +157,8 @@ class FintracQuestion:
     #: gold itself, independent of chunking. ``supporting_ids`` are the
     #: passages of the loaded chunk config that overlap these spans.
     evidence_spans: tuple[tuple[str, int, int], ...] = ()
-    items: tuple[str, ...] = ()
+    #: Required items, each a tuple of accepted aliases (see :func:`item_recall`).
+    items: tuple[tuple[str, ...], ...] = ()
     answer_check: str = ""
 
     @property
@@ -1320,7 +1321,7 @@ def load_questions(
                 documents=tuple(row["documents"]),
                 supporting_ids=tuple(dict.fromkeys(supports)),
                 evidence_spans=tuple(spans),
-                items=tuple(row.get("items", ())),
+                items=tuple(aliases(item) for item in row.get("items", ())),
                 answer_check=row.get("answer_check", ""),
             )
         )
@@ -1346,48 +1347,74 @@ def squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", normalize(text))
 
 
-def item_recall(answer: str, items: Sequence[str]) -> float:
+#: An item is one name, or a list of accepted names for the same thing.
+Item = str | Sequence[str]
+
+#: Characters either side of an evidence span the answer audit searches. Every
+#: span and items answer in question set v2 lies within 500 characters of its
+#: anchor (106 inside the anchor itself), so a tight window still passes and
+#: catches answers that drifted from their evidence.
+AUDIT_WINDOW_CHARS = 500
+
+
+def aliases(item: Item) -> tuple[str, ...]:
+    """Return an item's accepted names: a string is one name, a list is several."""
+    return (item,) if isinstance(item, str) else tuple(item)
+
+
+def item_recall(
+    answer: str, items: Sequence[Item], answers: Sequence[str] = ()
+) -> float:
     """Return the share of required ``items`` that ``answer`` names.
 
-    Matching ignores case, punctuation, spacing and ``#``/``*`` prefixes, so
-    "#ProjectLEGION" names the item "LEGION" and "high risk exchanges" names
-    "high-risk exchange". Questions without items score 1.0 for any answer.
+    Each item is a string or a list of aliases ("Canada Revenue Agency",
+    "CRA"); naming any alias counts. Matching ignores case, punctuation,
+    spacing and ``#``/``*`` prefixes, so "#ProjectLEGION" names the item
+    "LEGION". A question without items is scored on its ``answers``, taken as
+    one item whose aliases are the accepted answers (decision 10), so a wrong
+    answer scores 0 rather than 1.
+
+    Raises
+    ------
+    ValueError
+        When there are neither items nor answers to score against.
     """
-    if not items:
-        return 1.0
+    required = [aliases(item) for item in items] or (
+        [tuple(answers)] if answers else []
+    )
+    if not required:
+        raise ValueError("item recall needs items or accepted answers")
     text = squash(answer)
-    return sum(squash(item) in text for item in items) / len(items)
+    return sum(
+        any(name and name in text for name in map(squash, names)) for names in required
+    ) / len(required)
 
 
-def audit_answers(path: Path, snapshot: Snapshot, *, window: int = 1) -> list[str]:
+def audit_answers(
+    path: Path, snapshot: Snapshot, *, window: int = AUDIT_WINDOW_CHARS
+) -> list[str]:
     """Check each answer against its evidence; return problems, empty if none.
 
-    The check depends on the question's ``answer_check``:
+    The evidence is the layer 2 text within ``window`` characters of each
+    evidence span, so the audit gives the same result under every chunk
+    config. The check depends on the question's ``answer_check``:
 
-    * ``span``: an accepted answer appears in a passage holding an anchor or in
-      one of its ``window`` neighbours.
-    * ``items``: every required item appears in those passages or in the title
-      of an evidence publication.
+    * ``span``: an accepted answer appears in that evidence text.
+    * ``items``: every required item (any alias) appears in that text or in
+      the title of an evidence publication.
     * ``title``: every required item appears in an evidence publication title.
     * ``derived``: the answer is reasoned from the evidence (an order, a
       comparison, yes or no) and is reviewed by hand, so it is skipped here.
     """
     questions = load_questions(path, snapshot)
-    position = {p.passage_id: i for i, p in enumerate(snapshot.passages)}
     titles = {p.slug: p.title for p in snapshot.publications}
     problems = []
     for q in questions:
         if not q.answers or q.answer_check == "derived":
             continue
-        nearby: set[int] = set()
-        for pid in q.supporting_ids:
-            i = position[pid]
-            nearby.update(range(max(0, i - window), i + window + 1))
         texts = [
-            f"{snapshot.passages[i].title} {snapshot.passages[i].text}"
-            for i in sorted(nearby)
-            if i < len(snapshot.passages)
-            and snapshot.passages[i].passage_id.split("::")[1] in q.documents
+            snapshot.documents[slug].text[max(0, start - window) : end + window]
+            for slug, start, end in q.evidence_spans
         ]
         doc_titles = [titles.get(d, "") for d in q.documents]
         if q.answer_check == "span":
@@ -1400,9 +1427,9 @@ def audit_answers(path: Path, snapshot: Snapshot, *, window: int = 1) -> list[st
             pool = doc_titles if q.answer_check == "title" else [*texts, *doc_titles]
             squashed = [squash(t) for t in pool]
             for item in q.items:
-                if not any(squash(item) in t for t in squashed):
+                if not any(squash(name) in t for name in item for t in squashed):
                     problems.append(
-                        f"{q.question_id}: item {item!r} not in its evidence"
+                        f"{q.question_id}: item {item[0]!r} not in its evidence"
                     )
         else:
             problems.append(f"{q.question_id}: unknown answer_check {q.answer_check!r}")

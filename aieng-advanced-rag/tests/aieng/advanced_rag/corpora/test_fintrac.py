@@ -701,8 +701,21 @@ def test_overlapping_chunks_both_hold_an_anchor_in_the_repeat(tmp_path):
 def test_item_recall_ignores_case_punctuation_and_hashtags():
     items = ["LEGION", "high-risk exchange", "Hong Kong"]
     assert fintrac.item_recall("#ProjectLEGION; high risk exchanges", items) == 2 / 3
-    assert fintrac.item_recall("anything", []) == 1.0
     assert fintrac.item_recall("", items) == 0.0
+
+
+def test_item_recall_accepts_aliases_and_falls_back_to_answers():
+    items = [["Canada Revenue Agency", "CRA"], ["Anti-Fraud Centre", "CAFC"]]
+    assert fintrac.item_recall("The CAFC and the CRA.", items) == 1.0
+    assert fintrac.item_recall("The CRA.", items) == 0.5
+    # M4: no items means the accepted answers form one item, so a wrong answer
+    # scores 0 instead of 1 (decision 10).
+    answers = ["Bank of Montreal", "BMO"]
+    assert fintrac.item_recall("It is led by BMO.", [], answers) == 1.0
+    assert fintrac.item_recall("TD Bank leads it.", [], answers) == 0.0
+    assert fintrac.item_recall("I don't know.", [], answers) == 0.0
+    with pytest.raises(ValueError, match="items or accepted answers"):
+        fintrac.item_recall("anything", [])
 
 
 def _audit_file(tmp_path, rows):
@@ -751,3 +764,42 @@ def test_audit_reports_unsupported_answers(tmp_path):
     problems = fintrac.audit_answers(_audit_file(tmp_path, rows), _snapshot(tmp_path))
     assert [p.split(":")[0] for p in problems] == ["s", "i", "t"]
     assert "'plums'" in problems[1]
+
+
+def test_loader_reads_items_as_alias_tuples(tmp_path):
+    rows = [_row("i", "items", ["x"], "keyword", items=["orchard", ["fraud", "scam"]])]
+    [question] = fintrac.load_questions(
+        _audit_file(tmp_path, rows), _snapshot(tmp_path)
+    )
+    assert question.items == (("orchard",), ("fraud", "scam"))
+
+
+def test_audit_is_the_same_under_every_chunk_config(tmp_path):
+    rows = [
+        _row("s", "span", ["Example Credit Union"], "Project Pomme is led"),
+        _row("i", "items", ["x"], "keyword", items=["orchard", ["fraud", "scam"]]),
+        _row("bad", "span", ["Another Bank"], "Project Pomme is led"),
+    ]
+    path = _audit_file(tmp_path, rows)
+    snap = _snapshot(tmp_path)
+    results = {
+        config.label: fintrac.audit_answers(path, fintrac.rechunk(snap, config))
+        for config in (
+            fintrac.ChunkConfig(80),
+            fintrac.DEFAULT_CHUNKS,
+            fintrac.ChunkConfig(300, 50),
+        )
+    }
+    assert len({tuple(r) for r in results.values()}) == 1
+    assert [p.split(":")[0] for p in results["c1500-o0"]] == ["bad"]
+
+
+def test_audit_window_is_measured_in_characters_around_the_span(tmp_path):
+    # "Phantom apples" sits far below the Project Pomme anchor on the page.
+    rows = [_row("far", "span", ["Phantom apples"], "Project Pomme is led")]
+    path = _audit_file(tmp_path, rows)
+    snap = _snapshot(tmp_path)
+    assert fintrac.audit_answers(path, snap, window=20) == [
+        "far: no accepted answer near its evidence"
+    ]
+    assert fintrac.audit_answers(path, snap, window=5000) == []
