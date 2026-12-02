@@ -48,20 +48,33 @@ def main() -> int:
     args = parser.parse_args()
 
     path = args.snapshot or fintrac.snapshot_path()
+    manifest = json.loads(MANIFEST.read_text()) if MANIFEST.exists() else None
     if args.offline:
         snapshot = fintrac.read_snapshot(path)
+        if manifest is not None and not args.pin:
+            drift = fintrac.check_against_manifest(snapshot, manifest, allow_drift=args.allow_drift)
+            print("Matches the pinned manifest." if not drift else f"Changed since pinning: {', '.join(drift)}")
     else:
         snapshot = fintrac.build_snapshot(delay_seconds=args.delay)
-        fintrac.write_snapshot(snapshot, path)
-        print(f"Wrote {len(snapshot.passages)} passages from {len(snapshot.publications)} publications to {path}")
+        staged = fintrac.stage_snapshot(snapshot, path, manifest, pin=args.pin)
+        if staged.accepted:
+            print(f"Wrote {len(snapshot.passages)} passages from {len(snapshot.publications)} publications to {path}")
+            if manifest is not None and not args.pin:
+                print("Matches the pinned manifest.")
+        else:
+            print(
+                f"Changed since pinning: {', '.join(staged.drift)}. The cached snapshot at {path} is unchanged; "
+                f"this fetch was kept at {staged.path}. Re-check the affected questions, then re-pin with --pin.",
+                file=sys.stderr,
+            )
+            if not args.allow_drift:
+                return 1
+            print("--allow-drift: checking the questions against the new fetch.")
 
     if args.pin:
         MANIFEST.write_text(json.dumps(fintrac.manifest_from(snapshot), ensure_ascii=False, indent=1) + "\n")
         print(f"Pinned {MANIFEST.relative_to(HERE.parents[1])}; commit it with any question changes.")
-    elif MANIFEST.exists():
-        drift = fintrac.check_against_manifest(snapshot, json.loads(MANIFEST.read_text()), allow_drift=args.allow_drift)
-        print("Matches the pinned manifest." if not drift else f"Changed since pinning: {', '.join(drift)}")
-    else:
+    elif manifest is None:
         print("No manifest yet: rerun with --pin to create fintrac/manifest.json.")
 
     questions = fintrac.load_questions(QUESTIONS, snapshot.passages)

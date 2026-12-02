@@ -516,6 +516,71 @@ def check_against_manifest(
     return drift
 
 
+@dataclass(frozen=True)
+class StagedSnapshot:
+    """Where a fresh fetch ended up after :func:`stage_snapshot`.
+
+    Attributes
+    ----------
+    path : Path
+        The file now holding the fetched snapshot: the cache path when it was
+        accepted, otherwise a ``snapshot.drift-<time>.json`` file beside it.
+    accepted : bool
+        True when the fetch replaced the cached snapshot.
+    drift : list of str
+        Slugs whose extracted text differs from the manifest.
+    """
+
+    path: Path
+    accepted: bool
+    drift: list[str]
+
+
+def drift_path(path: Path, fetched_at: str) -> Path:
+    """Return the file a rejected fetch is kept in, named by its fetch time."""
+    stamp = datetime.fromisoformat(fetched_at).astimezone(timezone.utc)
+    return path.with_name(f"{path.stem}.drift-{stamp:%Y%m%dT%H%M%SZ}{path.suffix}")
+
+
+def stage_snapshot(
+    snapshot: Snapshot,
+    path: Path,
+    manifest: dict[str, Any] | None,
+    *,
+    pin: bool = False,
+) -> StagedSnapshot:
+    """Write a fresh fetch, replacing the cached snapshot only if it is safe.
+
+    The fetch is written to a staging file beside ``path`` first. It replaces
+    ``path`` (atomically) when ``pin`` is set, when there is no manifest yet,
+    or when its digests match ``manifest``. Otherwise it is moved to
+    :func:`drift_path` and ``path`` is left untouched, so a routine verify run
+    can never overwrite the only copy of the pinned text.
+
+    Raises
+    ------
+    ValueError
+        When the manifest comes from a different parser version. The fetch is
+        still kept at the drift path before the error propagates.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f"{path.stem}.staging{path.suffix}")
+    write_snapshot(snapshot, staging)
+    drift: list[str] = []
+    try:
+        if not pin and manifest is not None:
+            drift = check_against_manifest(snapshot, manifest, allow_drift=True)
+    except ValueError:
+        staging.replace(drift_path(path, snapshot.fetched_at))
+        raise
+    if drift:
+        kept = drift_path(path, snapshot.fetched_at)
+        staging.replace(kept)
+        return StagedSnapshot(kept, False, drift)
+    staging.replace(path)
+    return StagedSnapshot(path, True, [])
+
+
 # ---------------------------------------------------------------------------
 # Questions
 # ---------------------------------------------------------------------------

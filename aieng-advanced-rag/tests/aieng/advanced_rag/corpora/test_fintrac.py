@@ -168,6 +168,63 @@ def test_manifest_drift_is_refused_unless_allowed():
     ]
 
 
+def _drifted(snap: fintrac.Snapshot) -> fintrac.Snapshot:
+    return fintrac.Snapshot(
+        "2026-12-03T09:30:00+00:00",
+        snap.publications,
+        snap.passages,
+        dict.fromkeys(snap.digests, "f" * 64),
+    )
+
+
+def test_drifted_fetch_leaves_the_cached_snapshot_intact(tmp_path):
+    snap = _snapshot()
+    manifest = fintrac.manifest_from(snap)
+    path = tmp_path / "snapshot.json"
+    fintrac.write_snapshot(snap, path)
+    before = path.read_bytes()
+
+    staged = fintrac.stage_snapshot(_drifted(snap), path, manifest)
+
+    assert not staged.accepted and staged.drift == ["operation/demo"]
+    assert path.read_bytes() == before
+    assert staged.path == tmp_path / "snapshot.drift-20261203T093000Z.json"
+    assert fintrac.read_snapshot(staged.path).digests["operation/demo"] == "f" * 64
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "snapshot.drift-20261203T093000Z.json",
+        "snapshot.json",
+    ]
+
+
+def test_matching_fetch_replaces_the_cache(tmp_path):
+    snap = _snapshot()
+    path = tmp_path / "snapshot.json"
+    path.write_text("stale")
+    staged = fintrac.stage_snapshot(snap, path, fintrac.manifest_from(snap))
+    assert staged.accepted and staged.path == path and staged.drift == []
+    assert fintrac.read_snapshot(path).digests == snap.digests
+    assert [p.name for p in tmp_path.iterdir()] == ["snapshot.json"]
+
+
+def test_pin_or_first_build_accepts_any_fetch(tmp_path):
+    snap = _snapshot()
+    manifest = fintrac.manifest_from(snap)
+    path = tmp_path / "snapshot.json"
+    assert fintrac.stage_snapshot(_drifted(snap), path, manifest, pin=True).accepted
+    assert fintrac.stage_snapshot(_drifted(snap), tmp_path / "new.json", None).accepted
+
+
+def test_parser_mismatch_keeps_the_fetch_and_the_cache(tmp_path):
+    snap = _snapshot()
+    manifest = {**fintrac.manifest_from(snap), "parser_version": "old"}
+    path = tmp_path / "snapshot.json"
+    path.write_text("pinned")
+    with pytest.raises(ValueError, match="parser version"):
+        fintrac.stage_snapshot(snap, path, manifest)
+    assert path.read_text() == "pinned"
+    assert fintrac.drift_path(path, snap.fetched_at).exists()
+
+
 def _question_file(tmp_path, evidence, answers=("Example Credit Union",)):
     path = tmp_path / "q.json"
     rows = [
