@@ -162,6 +162,9 @@ class FintracQuestion:
     answer_check: str = ""
     #: How the evidence is laid out (decision 13), from :func:`evidence_structure`.
     structure: str = ""
+    #: Our overlay entry for this question, if any (decision 14, C11): flags,
+    #: filter results and review records from ``questions-annotations.json``.
+    annotation: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def is_answerable(self) -> bool:
@@ -1333,12 +1336,78 @@ def _default_passage_spans(snapshot: Snapshot) -> dict[str, list[tuple[int, int]
     return by_slug
 
 
+#: Keys an annotation may carry. ``item_aliases`` changes scoring; the rest are
+#: flags and records read by reports: ``binary`` (C4), ``needs_all_evidence``
+#: (V-C3b), ``no_retrieval_correct`` and ``single_document_correct`` with the
+#: ``model`` that produced them (C9), and ``reviewer``, ``date``, ``note`` (C8).
+ANNOTATION_KEYS = frozenset(
+    {
+        "binary",
+        "item_aliases",
+        "needs_all_evidence",
+        "no_retrieval_correct",
+        "single_document_correct",
+        "model",
+        "reviewer",
+        "date",
+        "note",
+    }
+)
+
+
+def read_annotations(path: Path | None) -> dict[str, dict[str, Any]]:
+    """Read an annotation overlay, keyed by question id; {} when there is none.
+
+    The overlay (decision 14) adds our flags, aliases and review records to
+    questions in files we do not edit. An unknown key is an error, so a typo
+    never silently does nothing.
+    """
+    if path is None or not Path(path).exists():
+        return {}
+    notes: dict[str, dict[str, Any]] = json.loads(
+        Path(path).read_text(encoding="utf-8")
+    )["annotations"]
+    for qid, note in notes.items():
+        unknown = set(note) - ANNOTATION_KEYS
+        if unknown:
+            raise ValueError(f"{qid}: unknown annotation keys {sorted(unknown)}")
+    return notes
+
+
+def _with_aliases(
+    qid: str,
+    items: tuple[tuple[str, ...], ...],
+    answers: Sequence[str],
+    extra: Mapping[str, Sequence[str]],
+) -> tuple[tuple[str, ...], ...]:
+    """Append overlay aliases to the item one of whose names matches each key.
+
+    Keys are matched as :func:`item_recall` matches names (:func:`squash`). A
+    question without items matches keys against its accepted answers, which
+    then become one explicit item; the answers themselves, and so exact match
+    and token F1, are unchanged. A key that matches nothing is an error: the
+    question was edited and the overlay entry is stale.
+    """
+    groups = [list(group) for group in items] or [list(answers)]
+    for key, names in extra.items():
+        target = next(
+            (g for g in groups if squash(key) in {squash(n) for n in g}), None
+        )
+        if target is None:
+            raise ValueError(
+                f"{qid}: item_aliases key {key!r} matches no item or accepted answer"
+            )
+        target.extend(name for name in names if name not in target)
+    return tuple(tuple(group) for group in groups)
+
+
 def load_questions(
     path: Path,
     snapshot: Snapshot,
     *,
     split: str | None = None,
     include_null: bool = True,
+    annotations: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[FintracQuestion]:
     """Resolve the committed question file against a snapshot's layer 2 text.
 
@@ -1347,8 +1416,19 @@ def load_questions(
     ``snapshot.chunks`` that overlap the span (:func:`gold_passages`), so gold
     follows any chunk config. Unresolved anchors raise with the question IDs so
     a changed page is caught at load.
+
+    ``annotations`` (from :func:`read_annotations`) is applied by question id:
+    ``item_aliases`` extends the items, and the whole entry is kept as
+    ``FintracQuestion.annotation``. An id the question file does not hold is an
+    error.
     """
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    annotations = annotations or {}
+    unknown = set(annotations) - {row["id"] for row in payload["questions"]}
+    if unknown:
+        raise ValueError(
+            f"annotations name questions not in {Path(path).name}: {sorted(unknown)}"
+        )
     default_spans = _default_passage_spans(snapshot)
     questions, missing = [], []
     for row in payload["questions"]:
@@ -1373,6 +1453,12 @@ def load_questions(
             raise ValueError(
                 f"{row['id']}: answerable questions need evidence and nulls need none"
             )
+        note = annotations.get(row["id"], {})
+        items = tuple(aliases(item) for item in row.get("items", ()))
+        if "item_aliases" in note:
+            items = _with_aliases(
+                row["id"], items, row["answers"], note["item_aliases"]
+            )
         questions.append(
             FintracQuestion(
                 question_id=row["id"],
@@ -1384,9 +1470,10 @@ def load_questions(
                 documents=tuple(row["documents"]),
                 supporting_ids=tuple(dict.fromkeys(supports)),
                 evidence_spans=tuple(spans),
-                items=tuple(aliases(item) for item in row.get("items", ())),
+                items=items,
                 answer_check=row.get("answer_check", ""),
                 structure=evidence_structure(spans, snapshot, default_spans),
+                annotation=dict(note),
             )
         )
     if missing:
@@ -1590,7 +1677,11 @@ def item_scores(
 
 
 def audit_answers(
-    path: Path, snapshot: Snapshot, *, window: int = AUDIT_WINDOW_CHARS
+    path: Path,
+    snapshot: Snapshot,
+    *,
+    window: int = AUDIT_WINDOW_CHARS,
+    annotations: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Check each answer against its evidence; return problems, empty if none.
 
@@ -1605,7 +1696,7 @@ def audit_answers(
     * ``derived``: the answer is reasoned from the evidence (an order, a
       comparison, yes or no) and is reviewed by hand, so it is skipped here.
     """
-    questions = load_questions(path, snapshot)
+    questions = load_questions(path, snapshot, annotations=annotations)
     titles = {p.slug: p.title for p in snapshot.publications}
     problems = []
     for q in questions:

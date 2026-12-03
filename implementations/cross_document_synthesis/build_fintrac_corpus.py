@@ -42,6 +42,7 @@ from aieng.advanced_rag.corpora import fintrac
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "fintrac" / "manifest.json"
 QUESTIONS = HERE / "fintrac" / "questions.json"
+ANNOTATIONS = HERE / "fintrac" / "questions-annotations.json"
 
 
 def _report_raw_only(slugs: list[str]) -> None:
@@ -127,7 +128,9 @@ def main() -> int:
 
 def _check_questions(snapshot: fintrac.Snapshot) -> int:
     """Resolve the questions, then check publications, multi-hop gold and answers."""
-    questions = fintrac.load_questions(QUESTIONS, snapshot)
+    annotations = fintrac.read_annotations(ANNOTATIONS)
+    questions = fintrac.load_questions(QUESTIONS, snapshot, annotations=annotations)
+    print(f"Annotations applied: {len(annotations)} question(s) from {ANNOTATIONS.name}")
     known = {p.slug for p in snapshot.publications}
     unknown = sorted({d for q in questions for d in q.documents} - known)
     if unknown:
@@ -145,7 +148,7 @@ def _check_questions(snapshot: fintrac.Snapshot) -> int:
     if multi:
         print(f"Multi-publication questions resolving to one passage: {', '.join(multi)}", file=sys.stderr)
         return 1
-    problems = fintrac.audit_answers(QUESTIONS, snapshot)
+    problems = fintrac.audit_answers(QUESTIONS, snapshot, annotations=annotations)
     if problems:
         print("Answer audit failed:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1

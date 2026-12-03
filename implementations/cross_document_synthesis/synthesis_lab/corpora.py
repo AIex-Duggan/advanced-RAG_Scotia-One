@@ -163,8 +163,11 @@ def load_fintrac(
     manifest = json.loads(manifest_path.read_text())
     fintrac.check_against_manifest(snap, manifest, allow_drift=allow_drift)
     questions_path = FINTRAC_DIR / "questions.json"
+    # Decision 14: our flags and aliases for questions.json, applied on load.
+    annotations_path = FINTRAC_DIR / "questions-annotations.json"
+    annotations = fintrac.read_annotations(annotations_path)
     split = FINTRAC_SPLITS[name]
-    records = fintrac.load_questions(questions_path, snap, split=split, include_null=False)
+    records = fintrac.load_questions(questions_path, snap, split=split, include_null=False, annotations=annotations)
     return Corpus(
         name,
         tuple(snap.passages),
@@ -172,6 +175,7 @@ def load_fintrac(
         {
             "revision": f"{manifest['extraction_version']}+{snap.chunks.key}@{manifest['fetched_at']}",
             "questions_sha256": fintrac.questions_sha256(questions_path),
+            "annotations_sha256": (fintrac.questions_sha256(annotations_path) if annotations_path.exists() else None),
             # Layer 3: the chunk config and the exact passages it cut.
             "corpus_sha256": fintrac.corpus_digest(snap),
             "chunks": snap.chunks.key,

@@ -1,0 +1,17 @@
+{
+ "version": "fintrac-annotations-v1",
+ "note": "Our flags, aliases and review records for questions in questions.json, keyed by question id and applied at load time (decision 14). questions.json itself is not edited. item_aliases maps an existing item name (or, for a question without items, an accepted answer) to extra accepted names.",
+ "annotations": {
+  "fintrac::x-09": {
+   "item_aliases": {
+    "Anti-Fraud Centre": [
+     "CAFC"
+    ],
+    "Canada Revenue Agency": [
+     "CRA"
+    ]
+   },
+   "note": "answers accept 'CAFC and CRA'; the items did not"
+  }
+ }
+}

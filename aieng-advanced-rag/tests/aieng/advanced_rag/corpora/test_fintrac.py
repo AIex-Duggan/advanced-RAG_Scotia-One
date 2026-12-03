@@ -915,3 +915,73 @@ def test_evidence_structure_cross_document_and_null():
     assert fintrac.evidence_structure([], snap, {}) == "null"
     spans = [("a", 0, 5), ("b", 0, 5)]
     assert fintrac.evidence_structure(spans, snap, {}) == "cross-doc multi-hop"
+
+
+# C11: the annotation overlay changes scoring without editing the question file.
+
+
+def _overlay(tmp_path, annotations):
+    path = tmp_path / "annotations.json"
+    path.write_text(json.dumps({"version": "t", "annotations": annotations}))
+    return fintrac.read_annotations(path)
+
+
+def test_overlay_adds_aliases_to_the_matching_item(tmp_path):
+    rows = [
+        _row("i", "items", ["x"], "keyword", items=["Anti-Fraud Centre", "orchard"])
+    ]
+    path = _audit_file(tmp_path, rows)
+    before = path.read_text()
+    notes = _overlay(
+        tmp_path,
+        {"i": {"item_aliases": {"anti fraud centre": ["CAFC"]}, "reviewer": "Z"}},
+    )
+    [plain] = fintrac.load_questions(path, _snapshot(tmp_path))
+    [overlaid] = fintrac.load_questions(path, _snapshot(tmp_path), annotations=notes)
+    assert overlaid.items == (("Anti-Fraud Centre", "CAFC"), ("orchard",))
+    assert overlaid.annotation == notes["i"] and plain.annotation == {}
+    assert fintrac.item_recall("the CAFC and orchard", plain.items) == 0.5
+    assert fintrac.item_recall("the CAFC and orchard", overlaid.items) == 1.0
+    assert path.read_text() == before  # the question file is untouched
+
+
+def test_overlay_aliases_for_a_question_without_items_extend_its_answers(tmp_path):
+    rows = [_row("s", "span", ["Example Credit Union"], "Project Pomme is led")]
+    path = _audit_file(tmp_path, rows)
+    notes = _overlay(
+        tmp_path, {"s": {"item_aliases": {"Example Credit Union": ["ECU"]}}}
+    )
+    [q] = fintrac.load_questions(path, _snapshot(tmp_path), annotations=notes)
+    assert q.items == (("Example Credit Union", "ECU"),)
+    assert q.answers == ("Example Credit Union",)  # exact match and F1 unchanged
+
+
+def test_stale_or_mistyped_overlay_entries_are_errors(tmp_path):
+    path = _audit_file(
+        tmp_path, [_row("i", "items", ["x"], "keyword", items=["orchard"])]
+    )
+    snap = _snapshot(tmp_path)
+    stale = _overlay(tmp_path, {"i": {"item_aliases": {"plums": ["prunes"]}}})
+    with pytest.raises(ValueError, match="matches no item"):
+        fintrac.load_questions(path, snap, annotations=stale)
+    with pytest.raises(ValueError, match="not in"):
+        fintrac.load_questions(
+            path, snap, annotations=_overlay(tmp_path, {"nope": {"binary": True}})
+        )
+    with pytest.raises(ValueError, match="unknown annotation keys"):
+        _overlay(tmp_path, {"i": {"binnary": True}})
+
+
+def test_missing_overlay_file_means_no_annotations(tmp_path):
+    assert fintrac.read_annotations(tmp_path / "absent.json") == {}
+    assert fintrac.read_annotations(None) == {}
+
+
+def test_audit_uses_overlay_aliases(tmp_path):
+    # An item the evidence names only by an alias passes once the overlay adds it.
+    rows = [_row("i", "items", ["x"], "keyword", items=["orchard", "Pome"])]
+    path = _audit_file(tmp_path, rows)
+    snap = _snapshot(tmp_path)
+    assert fintrac.audit_answers(path, snap) == ["i: item 'Pome' not in its evidence"]
+    notes = _overlay(tmp_path, {"i": {"item_aliases": {"Pome": ["Pomme"]}}})
+    assert fintrac.audit_answers(path, snap, annotations=notes) == []
