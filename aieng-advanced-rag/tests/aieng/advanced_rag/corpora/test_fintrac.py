@@ -856,3 +856,62 @@ def test_item_scores_combine_recall_and_precision():
         "item_f1": pytest.approx(2 / 3),
         "item_complete": 1.0,
     }
+
+
+# C0: question structure from evidence spans (decision 13).
+
+
+def _structure(tmp_path, evidence, config=None):
+    snap = _snapshot(tmp_path)
+    if config:
+        snap = fintrac.rechunk(snap, config)
+    path = tmp_path / "s.json"
+    row = {
+        "id": "s",
+        "split": "test",
+        "category": "single-doc",
+        "type": "lookup",
+        "question": "?",
+        "answers": ["x"],
+        "documents": sorted({d for d, _ in evidence}),
+        "evidence": [{"document": d, "anchor": a} for d, a in evidence],
+    }
+    path.write_text(json.dumps({"version": "t", "questions": [row]}))
+    return fintrac.load_questions(path, snap)[0].structure
+
+
+def test_one_span_is_single_hop(tmp_path):
+    assert _structure(tmp_path, [("operation/demo", "Phantom apples")]) == "single-hop"
+
+
+def test_spans_in_different_sections_are_in_document_multi_hop(tmp_path):
+    evidence = [
+        ("operation/demo", "led by the Example Credit Union"),
+        ("operation/demo", "Phantom apples"),
+    ]
+    assert _structure(tmp_path, evidence) == "in-doc multi-hop"
+
+
+def test_spans_one_passage_holds_in_one_section_are_single_hop(tmp_path):
+    evidence = [
+        ("operation/demo", "Phantom apples"),
+        ("operation/demo", "Pear structuring"),
+    ]
+    assert _structure(tmp_path, evidence) == "single-hop"
+
+
+def test_structure_ignores_the_loaded_chunk_config(tmp_path):
+    evidence = [
+        ("operation/demo", "Phantom apples"),
+        ("operation/demo", "Pear structuring"),
+    ]
+    # At c80 the two anchors sit in different passages, but the label is
+    # computed under the default config, so it does not move with the config.
+    assert _structure(tmp_path, evidence, fintrac.ChunkConfig(80)) == "single-hop"
+
+
+def test_evidence_structure_cross_document_and_null():
+    snap = fintrac.Snapshot("2030-01-01T00:00:00+00:00", [], [])
+    assert fintrac.evidence_structure([], snap, {}) == "null"
+    spans = [("a", 0, 5), ("b", 0, 5)]
+    assert fintrac.evidence_structure(spans, snap, {}) == "cross-doc multi-hop"

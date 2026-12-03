@@ -51,6 +51,9 @@ class Question:
     #: Score answers by items (decision 10): recall, precision, F1. A question
     #: without items is scored on its answers as one aliased item.
     scored_by_items: bool = False
+    #: How the evidence is laid out (decision 13): single-hop, in-doc
+    #: multi-hop, cross-doc multi-hop. Empty for corpora without spans.
+    structure: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,7 @@ def _fintrac_question(q: Any, snap: Any) -> Question:
         passage_spans=passage_spans,
         items=q.items,
         scored_by_items=True,
+        structure=q.structure,
     )
 
 

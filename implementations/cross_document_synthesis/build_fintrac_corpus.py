@@ -135,6 +135,8 @@ def _check_questions(snapshot: fintrac.Snapshot) -> int:
         return 1
     counts = Counter((q.split, q.category) for q in questions)
     print("Questions resolved:", ", ".join(f"{s}/{c}={n}" for (s, c), n in sorted(counts.items())))
+    shapes = Counter(q.structure for q in questions)
+    print("Evidence structure:", ", ".join(f"{s}={shapes[s]}" for s in fintrac.STRUCTURES))
     multi = [
         q.question_id
         for q in questions

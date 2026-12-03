@@ -100,6 +100,9 @@ def summarize(questions: Sequence[Question], records: Sequence[dict[str, Any]]) 
     groups.update({c: [q for q in questions if q.category == c] for c in sorted({q.category for q in questions})})
     if {q.wording for q in questions} != {"original"}:
         groups.update({w: [q for q in questions if q.wording == w] for w in sorted({q.wording for q in questions})})
+    # Decision 13: report by evidence structure as well as by category.
+    structures = sorted({q.structure for q in questions if q.structure})
+    groups.update({f"structure:{s}": [q for q in questions if q.structure == s] for s in structures})
     report = {}
     for label, selected in groups.items():
         values = [question_scores(q, by_id[q.question_id]) for q in selected]

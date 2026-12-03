@@ -31,7 +31,7 @@ import re
 import time
 import unicodedata
 import urllib.request
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -160,6 +160,8 @@ class FintracQuestion:
     #: Required items, each a tuple of accepted aliases (see :func:`item_recall`).
     items: tuple[tuple[str, ...], ...] = ()
     answer_check: str = ""
+    #: How the evidence is laid out (decision 13), from :func:`evidence_structure`.
+    structure: str = ""
 
     @property
     def is_answerable(self) -> bool:
@@ -1271,6 +1273,66 @@ def gold_passages(snapshot: Snapshot, slug: str, span: tuple[int, int]) -> list[
     ]
 
 
+#: Question structures (decision 13), computed from evidence spans.
+STRUCTURES = ("single-hop", "in-doc multi-hop", "cross-doc multi-hop", "null")
+
+
+def _section_of(document: ExtractedDocument, position: int) -> int:
+    """Return the index of the section holding character ``position``."""
+    for i, section in enumerate(document.sections):
+        start = (section.heading_span or section.lines[0])[0]
+        if start <= position <= section.lines[-1][1]:
+            return i
+    return -1
+
+
+def evidence_structure(
+    spans: Sequence[tuple[str, int, int]],
+    snapshot: Snapshot,
+    default_spans: Mapping[str, Sequence[tuple[int, int]]],
+) -> str:
+    """Classify a question by how its evidence is laid out (decision 13).
+
+    * ``null``: no evidence.
+    * ``cross-doc multi-hop``: evidence in two or more publications.
+    * ``in-doc multi-hop``: two or more spans in one publication that sit in
+      different sections, or that no single default-config passage holds.
+    * ``single-hop``: one span, or spans one default passage holds together.
+
+    ``default_spans`` holds each publication's passage spans under
+    :data:`DEFAULT_CHUNKS`, so the label never depends on the loaded config.
+    It does depend on the chunking algorithm: a :data:`CHUNKER_VERSION` change
+    can move the default passage boundaries and so relabel a few questions.
+    """
+    if not spans:
+        return "null"
+    if len({slug for slug, _, _ in spans}) > 1:
+        return "cross-doc multi-hop"
+    if len(spans) == 1:
+        return "single-hop"
+    slug = spans[0][0]
+    document = snapshot.documents[slug]
+    sections = {_section_of(document, start) for _, start, _ in spans}
+    lo, hi = min(s for _, s, _ in spans), max(e for _, _, e in spans)
+    together = any(s <= lo and hi <= e for s, e in default_spans.get(slug, ()))
+    return "single-hop" if len(sections) == 1 and together else "in-doc multi-hop"
+
+
+def _default_passage_spans(snapshot: Snapshot) -> dict[str, list[tuple[int, int]]]:
+    """Return each publication's passage spans under the default chunk config."""
+    chunked = (
+        snapshot
+        if snapshot.chunks == DEFAULT_CHUNKS
+        else rechunk(snapshot, DEFAULT_CHUNKS)
+    )
+    by_slug: dict[str, list[tuple[int, int]]] = {}
+    for passage in chunked.passages:
+        by_slug.setdefault(passage.passage_id.split("::")[1], []).append(
+            chunked.spans[passage.passage_id]
+        )
+    return by_slug
+
+
 def load_questions(
     path: Path,
     snapshot: Snapshot,
@@ -1287,6 +1349,7 @@ def load_questions(
     a changed page is caught at load.
     """
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    default_spans = _default_passage_spans(snapshot)
     questions, missing = [], []
     for row in payload["questions"]:
         # "cross-split" questions span both publication partitions; they load
@@ -1323,6 +1386,7 @@ def load_questions(
                 evidence_spans=tuple(spans),
                 items=tuple(aliases(item) for item in row.get("items", ())),
                 answer_check=row.get("answer_check", ""),
+                structure=evidence_structure(spans, snapshot, default_spans),
             )
         )
     if missing:

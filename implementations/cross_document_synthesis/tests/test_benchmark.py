@@ -422,3 +422,14 @@ def test_paired_comparison_bootstraps_item_metrics():
     result = paired_comparison(questions, arm, control, samples=250)
     assert {"item_recall", "item_precision", "item_f1"} <= set(result["differences"])
     assert result["differences"]["item_recall"]["mean"] == 1.0
+
+
+def test_summary_reports_each_evidence_structure():
+    questions = [
+        Question("a", "Q?", ("x",), ("p1",), "single-doc", structure="single-hop"),
+        Question("b", "Q?", ("x",), ("p1",), "scenario", structure="in-doc multi-hop"),
+    ]
+    rows = [_row_for("a", "x"), _row_for("b", "y")]
+    report = summarize(questions, rows)
+    assert report["structure:single-hop"]["questions"] == 1
+    assert report["structure:in-doc multi-hop"]["metrics"]["exact_match"] == 0.0
