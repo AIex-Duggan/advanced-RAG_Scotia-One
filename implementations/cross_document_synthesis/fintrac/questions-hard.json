@@ -1,5 +1,421 @@
 {
  "version": "fintrac-hard-v1",
  "note": "Our question set (decision 14): questions written to need multi-hop retrieval or synthesis. Same schema and checks as questions.json; ids are fintrac::h-NN; split follows the publication-held-out rule with the test publications recorded in questions.json. Anchors are short locator phrases; no article text is stored here.",
- "questions": []
+ "questions": [
+  {
+   "id": "fintrac::h-01",
+   "split": "test",
+   "category": "cross-doc",
+   "type": "bridge",
+   "question": "FINTRAC's 2023 updated underground banking indicators say one kind of transaction made a resurgence when the businesses involved re-opened between pandemic closures. According to FINTRAC's earlier alert on that activity, which indicators should those businesses themselves assess?",
+   "answers": [
+    "regular use of bank drafts as a gaming buy-in or deposits of many bank drafts to a patron gaming fund account; a client accompanied by someone subject to a gaming ban; a client from a jurisdiction under currency control restrictions or sanctions with no local ties"
+   ],
+   "items": [
+    [
+     "gaming buy-in",
+     "buy-in",
+     "patron gaming fund"
+    ],
+    [
+     "gaming ban"
+    ],
+    [
+     "currency control"
+    ]
+   ],
+   "documents": [
+    "operation/casino",
+    "operation/ml-rec"
+   ],
+   "evidence": [
+    {
+     "document": "operation/ml-rec",
+     "anchor": "observed a resurgence of casino transactions when casinos re-opened"
+    },
+    {
+     "document": "operation/casino",
+     "anchor": "regularly uses bank drafts as a form of gaming buy-in"
+    },
+    {
+     "document": "operation/casino",
+     "anchor": "accompanied to a casino by an individual who is subject to a gaming ban"
+    },
+    {
+     "document": "operation/casino",
+     "anchor": "subject to currency control restrictions or sanctions and has no local ties"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-02",
+   "split": "test",
+   "category": "cross-doc",
+   "type": "version-diff",
+   "question": "FINTRAC's 2019 Project ATHENA alert and its 2023 update each group indicators by the sector that should assess them. Which sector has its own indicator group in 2019 but not in 2023, and which four sectors get new indicator groups in 2023?",
+   "answers": [
+    "casinos; real estate, securities, automotive and the legal profession"
+   ],
+   "items": [
+    [
+     "casino"
+    ],
+    [
+     "real estate"
+    ],
+    [
+     "securities"
+    ],
+    [
+     "automotive"
+    ],
+    [
+     "legal profession",
+     "legal professional"
+    ]
+   ],
+   "documents": [
+    "operation/casino",
+    "operation/ml-rec"
+   ],
+   "evidence": [
+    {
+     "document": "operation/casino",
+     "anchor": "involving Project ATHENA and should be assessed by casinos"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "should be considered in addition to those in the 2019 Operational Alert"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "to a real estate-related party (e.g., real estate agent/brokerage or real estate developer) in structured amounts"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "are used to purchase shorter-term investment products"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "transferred within a short period of time to vehicle import/export companies"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "are sent to a legal professional in structured amounts"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-03",
+   "split": "test",
+   "category": "cross-doc",
+   "type": "bridge",
+   "question": "FINTRAC's 2019 casino-related underground banking alert says the suspicious transactions it saw focused heavily on one financial instrument. Besides that instrument, which primary transaction types does FINTRAC's 2023 update name for underground banking disclosures?",
+   "answers": [
+    "electronic funds transfers, email money transfers and cash deposits"
+   ],
+   "items": [
+    [
+     "electronic funds transfer",
+     "EFT",
+     "wire transfer"
+    ],
+    [
+     "email money transfer",
+     "e-transfer",
+     "EMT"
+    ],
+    [
+     "cash deposit"
+    ]
+   ],
+   "documents": [
+    "operation/casino",
+    "operation/ml-rec"
+   ],
+   "evidence": [
+    {
+     "document": "operation/casino",
+     "anchor": "have heavily focused on the use of bank drafts"
+    },
+    {
+     "document": "operation/ml-rec",
+     "anchor": "electronic funds transfers, email money transfers, cash deposits, and bank drafts were the primary transaction types"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-04",
+   "split": "train",
+   "category": "single-doc",
+   "type": "version-diff",
+   "question": "FINTRAC's 2021 updated indicators on human trafficking for sexual exploitation add indicator groups for particular places where the trafficking happens. Which two kinds of place get their own group in 2021, compared with the 2016 indicator list reproduced in the same alert's appendix, which has no such groups?",
+   "answers": [
+    "private residences and illicit storefront businesses offering sexual services"
+   ],
+   "items": [
+    [
+     "private residence"
+    ],
+    [
+     "storefront"
+    ]
+   ],
+   "documents": [
+    "operation/oai-hts-2021"
+   ],
+   "evidence": [
+    {
+     "document": "operation/oai-hts-2021",
+     "anchor": "sexual exploitation out of private residences"
+    },
+    {
+     "document": "operation/oai-hts-2021",
+     "anchor": "sexual exploitation out of illicit storefront businesses offering sexual services"
+    },
+    {
+     "document": "operation/oai-hts-2021",
+     "anchor": "List of Indicators from FINTRAC's 2016 Operational Alert"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-05",
+   "split": "train",
+   "category": "single-doc",
+   "type": "version-diff",
+   "question": "How did FINTRAC's human trafficking indicators on virtual currency change between the 2016 list (reproduced in the 2021 alert's appendix) and the 2021 additions? Give the small purchase amounts the 2016 indicator uses as examples, and the kind of website the 2021 additions link virtual currency services to.",
+   "answers": [
+    "$3, $12 and $24; escort websites"
+   ],
+   "items": [
+    [
+     "$12"
+    ],
+    [
+     "$24"
+    ],
+    [
+     "escort website",
+     "escort websites"
+    ]
+   ],
+   "documents": [
+    "operation/oai-hts-2021"
+   ],
+   "evidence": [
+    {
+     "document": "operation/oai-hts-2021",
+     "anchor": "frequent purchases in multiples of small amounts (e.g., $3, $12, $24)"
+    },
+    {
+     "document": "operation/oai-hts-2021",
+     "anchor": "advertise their virtual currency services on escort websites"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-06",
+   "split": "train",
+   "category": "single-doc",
+   "type": "classification",
+   "question": "One indicator appears word for word in both the retail and the wholesale/supplier tables of FINTRAC's brief for dealers in precious metals and stones, but is classed differently in each. What is it, and is it transactional or behavioural in each table?",
+   "answers": [
+    "a customer or supplier keeping the transaction highly secret, such as asking that normal business records not be kept: transactional in the retail table, behavioural in the wholesale/supplier table"
+   ],
+   "items": [
+    [
+     "secrecy",
+     "business records"
+    ],
+    [
+     "transactional"
+    ],
+    [
+     "behavioural",
+     "behavioral"
+    ]
+   ],
+   "documents": [
+    "operation/dpms"
+   ],
+   "evidence": [
+    {
+     "document": "operation/dpms",
+     "anchor": "T for transactional indicators and B for behavioural indicators"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "T | The customer or supplier attempts to maintain a high degree of secrecy"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "B | The customer or supplier attempts to maintain a high degree of secrecy"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-07",
+   "split": "train",
+   "category": "single-doc",
+   "type": "classification",
+   "question": "In the wholesale/supplier table of FINTRAC's brief for dealers in precious metals and stones, which transactional (T) indicators are about how the purchase is paid for?",
+   "answers": [
+    "paying with cash only; paying through a lawyer's trust account; paying exclusively with cryptocurrency; using instruments from a foreign bank or not in Canadian dollars"
+   ],
+   "items": [
+    [
+     "cash only"
+    ],
+    [
+     "trust account"
+    ],
+    [
+     "cryptocurrency",
+     "crypto"
+    ],
+    [
+     "foreign bank",
+     "not in Canadian dollars"
+    ]
+   ],
+   "documents": [
+    "operation/dpms"
+   ],
+   "evidence": [
+    {
+     "document": "operation/dpms",
+     "anchor": "pays for high-priced jewellery or precious metals with cash only"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "pays for purchases through a lawyer's trust account"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "pays for expensive purchases exclusively with cryptocurrency"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "uses financial instruments from a foreign bank and/or that are not in Canadian dollars"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-08",
+   "split": "train",
+   "category": "single-doc",
+   "type": "classification",
+   "question": "FINTRAC's brief for dealers in precious metals and stones twice names a behaviour as being 'known as structuring' in its indicator tables. Which two behaviours are they, and which of the two is a behavioural (B) indicator?",
+   "answers": [
+    "frequently using layaway plans to avoid reporting requirements (retail); amassing a large amount of stored bullion or precious stones over time (wholesale/supplier, behavioural)"
+   ],
+   "items": [
+    [
+     "layaway"
+    ],
+    [
+     "bullion",
+     "stored"
+    ],
+    [
+     "behavioural",
+     "behavioral"
+    ]
+   ],
+   "documents": [
+    "operation/dpms"
+   ],
+   "evidence": [
+    {
+     "document": "operation/dpms",
+     "anchor": "frequently uses layaway plans in an apparent attempt to avoid reporting requirements"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "amasses a large amount of stored bullion or precious stones over time"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-09",
+   "split": "train",
+   "category": "single-doc",
+   "type": "bridge",
+   "question": "FINTRAC's brief for dealers in precious metals and stones warns that clients can make cash payments against one kind of purchase arrangement to structure transactions. Is the matching retail indicator transactional or behavioural, and how much cash within 24 hours triggers a large cash transaction report?",
+   "answers": [
+    "layaway plans; transactional; $10,000 or more"
+   ],
+   "items": [
+    [
+     "layaway"
+    ],
+    [
+     "transactional"
+    ],
+    [
+     "10,000",
+     "10000"
+    ]
+   ],
+   "documents": [
+    "operation/dpms"
+   ],
+   "evidence": [
+    {
+     "document": "operation/dpms",
+     "anchor": "clients can make cash payments against layaway plans in an attempt to structure transactions"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "When DPMS receive $10,000 or more in cash within a 24-hour period"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "T | The individual frequently uses layaway plans"
+    }
+   ],
+   "answer_check": "items"
+  },
+  {
+   "id": "fintrac::h-10",
+   "split": "train",
+   "category": "single-doc",
+   "type": "bridge",
+   "question": "In FINTRAC's brief for dealers in precious metals and stones, the risk section says a business's closeness to one kind of place can raise its risk. Which retail indicator involves a client repeatedly going through that kind of place, and is it transactional or behavioural?",
+   "answers": [
+    "the individual frequently crosses the Canada-U.S. border to buy jewellery or precious metals; transactional"
+   ],
+   "items": [
+    [
+     "border"
+    ],
+    [
+     "transactional"
+    ]
+   ],
+   "documents": [
+    "operation/dpms"
+   ],
+   "evidence": [
+    {
+     "document": "operation/dpms",
+     "anchor": "whether the business is close to a border crossing"
+    },
+    {
+     "document": "operation/dpms",
+     "anchor": "frequently crosses the Canada-U.S. border to buy jewellery or precious metals"
+    }
+   ],
+   "answer_check": "items"
+  }
+ ]
 }
