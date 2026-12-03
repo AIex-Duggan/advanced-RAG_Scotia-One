@@ -15,6 +15,7 @@ from aieng.advanced_rag.pipeline.spine import AdvancedRagSpine, SpineConfig, Spi
 from aieng.advanced_rag.retrieval.index import DenseIndex
 from aieng.advanced_rag.retrieval.interface import ScopeUnsupported
 
+from .budget import TokenBudget
 from .dense_baseline import ANSWER_TEMPLATE, DensePassageRetriever
 
 
@@ -95,6 +96,7 @@ class DecompositionAnswerer:
         *,
         retrieval_depth: int = 20,
         evidence_budget: int = 5,
+        budget: TokenBudget | None = None,
     ) -> None:
         if not 1 <= evidence_budget <= retrieval_depth <= len(passages):
             raise ValueError("budgets must satisfy 1 <= evidence <= retrieval <= corpus size")
@@ -110,6 +112,7 @@ class DecompositionAnswerer:
         self.complete = complete
         self.retrieval_depth = retrieval_depth
         self.evidence_budget = evidence_budget
+        self.budget = budget
         self.traces: dict[str, dict[str, Any]] = {}
 
     def answer(self, query_id: str, question: str, scope: str | None = None) -> SpineResult:
@@ -124,11 +127,17 @@ class DecompositionAnswerer:
         rankings = self.index.search(vectors, k=self.retrieval_depth)
         pooled = pool_rankings(rankings, self.retrieval_depth)
         retriever = DensePassageRetriever(self.passages, {question: pooled})
+        # D2: with a token budget the pooled ranking fills the context up to it.
+        chosen = self.budget.fit(pooled) if self.budget is not None else pooled[: self.evidence_budget]
         spine = AdvancedRagSpine(
             retrieve=retriever,
             grader=HeuristicGrader(),
             complete=self.complete,
-            config=SpineConfig(top_k=self.retrieval_depth, evidence_budget=self.evidence_budget, max_attempts=1),
+            config=SpineConfig(
+                top_k=self.retrieval_depth,
+                evidence_budget=len(chosen) if self.budget is not None else self.evidence_budget,
+                max_attempts=1,
+            ),
             policy=SingleShotPolicy(),
             template=ANSWER_TEMPLATE,
             max_chars=None,
@@ -141,7 +150,8 @@ class DecompositionAnswerer:
             "retrieval_queries": queries,
             "step_rankings": rankings,
             "pooled_ids": pooled,
-            "generation_ids": pooled[: self.evidence_budget],
+            "generation_ids": chosen,
+            **({"generation_tokens": self.budget.used(chosen)} if self.budget is not None else {}),
             "result": result.to_dict(),
             "raw_answer": result.answer.raw,
         }

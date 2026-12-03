@@ -99,3 +99,27 @@ def test_provider_failure_propagates():
     answerer = IRCoTAnswerer(p, v, encode, lambda _: "", lambda tools: SimpleNamespace(arun=fail))
     with pytest.raises(RuntimeError, match="provider"):
         asyncio.run(answerer.aanswer("q", "original"))
+
+
+def test_an_insufficient_verdict_survives_the_call_limit():
+    # D9(a): the call limit used to overwrite the agent's verdict, so the
+    # question was answered instead of abstaining.
+    p, v, encode = fixture()
+
+    class LlmCallsLimitExceededError(Exception):
+        pass
+
+    def factory(functions):
+        update, _ = functions
+
+        async def run(prompt):
+            update([], [], "", "insufficient")
+            raise LlmCallsLimitExceededError
+
+        return SimpleNamespace(arun=run)
+
+    prompts = []
+    answerer = IRCoTAnswerer(p, v, encode, prompts.append, factory)
+    result = answerer.answer("q", "original")
+    assert answerer.traces["q"]["stop_reason"] == "insufficient"
+    assert result.abstained and not prompts

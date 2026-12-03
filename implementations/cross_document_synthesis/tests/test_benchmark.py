@@ -457,3 +457,20 @@ def test_trace_labels_tag_owner_experiment_and_chunks():
     bare, _ = trace_labels(Corpus("musique", (), (), {}), "dense", models)
     assert bare == ["ri2", "musique", "dense"]
     assert not set(TRACED_SCORES) & set(OPTIONAL_TRACED_SCORES)
+
+
+def test_token_budget_enters_the_spec_and_the_trace_tags():
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from run_benchmark import trace_labels  # noqa: PLC0415
+
+    corpus, _, _ = synthetic_corpus()
+    plain = experiment_spec(corpus, "dense")
+    budgeted = experiment_spec(corpus, "dense", token_budget=2000)
+    # Without a budget the spec is as before, so earlier reports still resume.
+    assert "token_budget" not in plain["bounds"] and plain["bounds"]["generation_passages"] == 5
+    assert budgeted["bounds"]["token_budget"]["tokens"] == 2000
+    assert budgeted["bounds"]["retrieval_depth"] == budgeted["bounds"]["generation_passages"] == 40
+    models = SimpleNamespace(generation=SimpleNamespace(model="m"))
+    tags, metadata = trace_labels(Corpus("musique", (), (), {}), "dense", models, token_budget=2000)
+    assert tags[-1] == "budget:2000" and metadata["token_budget"] == 2000

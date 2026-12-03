@@ -21,6 +21,7 @@ from aieng.advanced_rag.models import ModelSet, choose_models
 from aieng.advanced_rag.proxy import resolve_api_key, resolve_base_url
 from aieng.advanced_rag.spend import SpendLimitReached
 from aieng.advanced_rag.tracing import RunTracer
+from synthesis_lab.budget import BUDGET_RETRIEVAL_DEPTH, TokenBudget, budget_spec
 from synthesis_lab.corpora import Corpus, Question, load_corpus, load_rewrites
 from synthesis_lab.decomposition import DECOMPOSITION_TEMPLATE, DecompositionAnswerer
 from synthesis_lab.dense_baseline import ANSWER_TEMPLATE
@@ -75,7 +76,13 @@ def git_revision() -> str:
 
 
 def trace_labels(
-    corpus: Corpus, method: str, models: ModelSet, *, owner: str | None = None, experiment: str | None = None
+    corpus: Corpus,
+    method: str,
+    models: ModelSet,
+    *,
+    owner: str | None = None,
+    experiment: str | None = None,
+    token_budget: int | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Return the Langfuse tags and metadata for one run.
 
@@ -93,6 +100,8 @@ def trace_labels(
         tags.append(f"exp:{experiment}")
     if provenance.get("chunks"):
         tags.append(f"chunks:{provenance['chunks']}")
+    if token_budget is not None:
+        tags.append(f"budget:{token_budget}")
     metadata: dict[str, Any] = {
         "corpus": corpus.name,
         "method": method,
@@ -100,12 +109,16 @@ def trace_labels(
         "owner": owner,
         "experiment": experiment,
         "git_revision": git_revision(),
+        "token_budget": token_budget,
     }
     for key in ("chunks", "revision", "corpus_sha256", "questions_sha256", "annotations_sha256", "split"):
         if provenance.get(key) is not None:
             metadata[key] = provenance[key]
     return tags, metadata
 
+
+#: Methods that take --token-budget (D2); corrective arms keep a five-passage grader.
+BUDGET_METHODS = ("dense", "decomposition", "ircot", "grep-agent", "hybrid-agent")
 
 #: Methods where a tool-using agent picks the evidence and the shared spine answers.
 AGENT_METHODS = ("grep-agent", "hybrid-agent")
@@ -125,14 +138,24 @@ def planning_prompt(method: str) -> str:
     if method in AGENT_METHODS:
         from aieng.advanced_rag.agents.records import DEFAULT_INSTRUCTION  # noqa: PLC0415
 
-        return DEFAULT_INSTRUCTION
+        return str(DEFAULT_INSTRUCTION)
     return DECOMPOSITION_TEMPLATE
 
 
 def experiment_spec(
-    corpus: Corpus, method: str, *, response_cache: Path | None = None, models: ModelSet | None = None
+    corpus: Corpus,
+    method: str,
+    *,
+    response_cache: Path | None = None,
+    models: ModelSet | None = None,
+    token_budget: int | None = None,
 ) -> dict[str, Any]:
-    """Identify input text, executable methods, and shared prompts."""
+    """Identify input text, executable methods, and shared prompts.
+
+    A ``token_budget`` (D2) deepens retrieval and replaces the five-passage
+    context; ``generation_passages`` then only caps what a context can hold.
+    Without one the spec is unchanged, so earlier reports still resume.
+    """
     models = models or choose_models()
     source_root = LAB_DIR.parents[1] / "aieng-advanced-rag/aieng/advanced_rag"
     paths = [
@@ -169,6 +192,12 @@ def experiment_spec(
         **({"agent_arm": agent_arm(method).to_dict()} if method in AGENT_METHODS else {}),
         "corrective_thresholds": {"sufficient": 0.6, "insufficient": 0.0, "tuned_on_musique": False},
     }
+    if token_budget is not None:
+        spec["bounds"].update(
+            retrieval_depth=BUDGET_RETRIEVAL_DEPTH,
+            generation_passages=BUDGET_RETRIEVAL_DEPTH,
+            token_budget=budget_spec(token_budget),
+        )
 
     if response_cache is not None:
         spec["response_cache_namespace"] = cache_namespace(response_cache)
@@ -219,6 +248,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     tracer: RunTracer | None = None,
     owner: str | None = None,
     experiment: str | None = None,
+    token_budget: int | None = None,
 ) -> dict[str, Any]:
     """Execute or resume a matched run, retaining failures with zero credit.
 
@@ -231,7 +261,9 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     if workers < 1:
         raise ValueError("workers must be positive")
     models = models or choose_models()
-    spec = experiment_spec(corpus, method, response_cache=response_cache, models=models)
+    if token_budget is not None and method not in BUDGET_METHODS:
+        raise ValueError(f"--token-budget applies to {', '.join(BUDGET_METHODS)}")
+    spec = experiment_spec(corpus, method, response_cache=response_cache, models=models, token_budget=token_budget)
     report = open_report(output, spec)
     if report["completed"]:
         report["scores"] = summarize(corpus.questions, report["records"])
@@ -248,6 +280,8 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
         if method in {"decomposition", "corrective"}
         else complete
     )
+    budget = TokenBudget.for_passages(token_budget, corpus.passages) if token_budget is not None else None
+    depth = {"retrieval_depth": BUDGET_RETRIEVAL_DEPTH} if budget is not None else {}
     if method == "ircot":
         from aieng.advanced_rag.agents.loop import AgentLoop  # noqa: PLC0415 - optional extra
 
@@ -263,11 +297,13 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                 enable_thinking=False,
             )
 
-        answerer: Any = IRCoTAnswerer(corpus.passages, docs, encode, complete, loop_factory)
+        answerer: Any = IRCoTAnswerer(corpus.passages, docs, encode, complete, loop_factory, budget=budget)
     elif method in AGENT_METHODS:
-        answerer = grep_agent_answerer(corpus, method, docs=docs, encode=encode, complete=complete, models=models)
+        answerer = grep_agent_answerer(
+            corpus, method, docs=docs, encode=encode, complete=complete, models=models, budget=budget
+        )
     elif method == "decomposition":
-        answerer = DecompositionAnswerer(corpus.passages, docs, encode, plan, complete)
+        answerer = DecompositionAnswerer(corpus.passages, docs, encode, plan, complete, **depth, budget=budget)
     elif method in {"dense", "corrective", "graded-single-pass"}:
         answerer = DenseAnswerer(
             corpus.passages,
@@ -280,6 +316,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
             if method in {"corrective", "graded-single-pass"}
             else None,
             rewrite=plan,
+            budget=budget,
         )
     else:
         raise ValueError(f"unknown method: {method}")
@@ -288,7 +325,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     started = time.perf_counter()
     # One trace per question, grouped into one Langfuse session for the run.
     # The run-wide tags and metadata are what Langfuse filters methods on.
-    tags, metadata = trace_labels(corpus, method, models, owner=owner, experiment=experiment)
+    tags, metadata = trace_labels(corpus, method, models, owner=owner, experiment=experiment, token_budget=token_budget)
     tracer = tracer or RunTracer(
         f"{corpus.name}/{method}",
         tags=tags,
@@ -313,7 +350,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                         # The reference decomposer keeps its last plan for tracing.
                         # Give each concurrent question a private instance.
                         implementation: Any = (
-                            DecompositionAnswerer(corpus.passages, docs, encode, plan, complete)
+                            DecompositionAnswerer(corpus.passages, docs, encode, plan, complete, **depth, budget=budget)
                             if method == "decomposition"
                             else answerer
                         )
@@ -407,7 +444,16 @@ def select_shared_300(corpus: Corpus) -> Corpus:
     return replace(corpus, questions=selected)
 
 
-def grep_agent_answerer(corpus: Corpus, method: str, *, docs: Any, encode: Any, complete: Any, models: ModelSet) -> Any:
+def grep_agent_answerer(
+    corpus: Corpus,
+    method: str,
+    *,
+    docs: Any,
+    encode: Any,
+    complete: Any,
+    models: ModelSet,
+    budget: TokenBudget | None = None,
+) -> Any:
     """Build the grep agent (D1b); the hybrid arm also gets dense search."""
     import numpy as np  # noqa: PLC0415
     from aieng.advanced_rag.agents.session_loop import arun_session  # noqa: PLC0415 - optional extra
@@ -435,6 +481,7 @@ def grep_agent_answerer(corpus: Corpus, method: str, *, docs: Any, encode: Any, 
         },
         arm=agent_arm(method),
         search=search,
+        budget=budget,
     )
 
 
@@ -488,7 +535,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Langfuse tag owner:<name> to filter your runs in the shared project (default $ADVANCED_RAG_OWNER)",
     )
     parser.add_argument("--experiment", help="Langfuse tag exp:<name>, e.g. E1-dense-baseline")
+    parser.add_argument(
+        "--token-budget",
+        type=int,
+        help="D2: fill the generation context in rank order up to this many tokens (bge-small tokenizer) "
+        "instead of the top 5 passages; retrieval depth becomes 40",
+    )
     return parser
+
+
+def chunk_config(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Any:
+    """Return the FINTRAC chunk config the flags ask for, or None for the default."""
+    if args.chunk_size is None and args.chunk_overlap is None:
+        return None
+    if not args.corpus.startswith("fintrac"):
+        parser.error("--chunk-size and --chunk-overlap apply only to FINTRAC corpora")
+    from aieng.advanced_rag.corpora.fintrac import MAX_PASSAGE_CHARS, ChunkConfig  # noqa: PLC0415
+
+    try:
+        return ChunkConfig(
+            MAX_PASSAGE_CHARS if args.chunk_size is None else args.chunk_size,
+            0 if args.chunk_overlap is None else args.chunk_overlap,
+        )
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def main() -> None:
@@ -497,19 +567,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.per_category < 0 or args.workers < 1:
         parser.error("selection must be non-negative and workers positive")
-    chunks = None
-    if args.chunk_size is not None or args.chunk_overlap is not None:
-        if not args.corpus.startswith("fintrac"):
-            parser.error("--chunk-size and --chunk-overlap apply only to FINTRAC corpora")
-        from aieng.advanced_rag.corpora.fintrac import MAX_PASSAGE_CHARS, ChunkConfig  # noqa: PLC0415
-
-        try:
-            chunks = ChunkConfig(
-                MAX_PASSAGE_CHARS if args.chunk_size is None else args.chunk_size,
-                0 if args.chunk_overlap is None else args.chunk_overlap,
-            )
-        except ValueError as error:
-            parser.error(str(error))
+    if args.token_budget is not None and (args.token_budget < 1 or args.method not in BUDGET_METHODS):
+        parser.error(f"--token-budget must be positive and applies to {', '.join(BUDGET_METHODS)}")
+    chunks = chunk_config(parser, args)
     if not args.live:
         report = json.loads(args.output.read_text())
     else:
@@ -546,6 +606,7 @@ def main() -> None:
                     models=models,
                     owner=args.owner,
                     experiment=args.experiment,
+                    token_budget=args.token_budget,
                 )
             )
         finally:

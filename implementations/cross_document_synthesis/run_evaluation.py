@@ -138,7 +138,7 @@ def compare(
                 )
                 or any(
                     a.get("bounds", {}).get(key, default) != b.get("bounds", {}).get(key, default)
-                    for key, default in (("retrieval_depth", 20), ("generation_passages", 5))
+                    for key, default in (("retrieval_depth", 20), ("generation_passages", 5), ("token_budget", None))
                 )
             ):
                 raise ValueError("comparison arms have unmatched inputs or answer settings")

@@ -16,6 +16,7 @@ from aieng.advanced_rag.pipeline.spine import AdvancedRagSpine, SpineConfig, Spi
 from aieng.advanced_rag.retrieval.index import DenseIndex
 from aieng.advanced_rag.retrieval.interface import ScopeUnsupported
 
+from .budget import BUDGET_RETRIEVAL_DEPTH, TokenBudget
 from .decomposition import pool_rankings
 from .dense_baseline import ANSWER_TEMPLATE, DensePassageRetriever, passage_text
 
@@ -172,6 +173,7 @@ class IRCoTAnswerer:
         max_rounds: int = 4,
         depth: int = 20,
         exposed: int = 5,
+        budget: TokenBudget | None = None,
     ) -> None:
         if len({p.passage_id for p in passages}) != len(passages):
             raise ValueError("duplicate passage IDs")
@@ -179,6 +181,7 @@ class IRCoTAnswerer:
         self.index = DenseIndex([p.passage_id for p in passages], vectors)
         self.encode, self.complete, self.loop_factory = encode_queries, complete, loop_factory
         self.max_rounds, self.depth, self.exposed = max_rounds, depth, exposed
+        self.budget = budget
         self.traces: dict[str, dict[str, Any]] = {}
 
     def answer(self, query_id: str, question: str, scope: str | None = None) -> SpineResult:
@@ -200,9 +203,13 @@ class IRCoTAnswerer:
             # The framework's bounded stop is an outcome; outages must reach the runner.
             if type(error).__name__ != "LlmCallsLimitExceededError":
                 raise
-            tools.stop_reason = "model_call_limit"
+            # D9(a): a verdict the agent already gave stands; the limit only
+            # names a stop the agent did not choose.
+            if not tools.stop_reason:
+                tools.stop_reason = "model_call_limit"
         stop = tools.stop_reason or "incomplete_update"
-        pooled = pool_rankings(tools.rankings, self.depth)
+        # D2: a budget may fill past five passages, so pool deeper than one search.
+        pooled = pool_rankings(tools.rankings, BUDGET_RETRIEVAL_DEPTH if self.budget is not None else self.depth)
         selected = tools.selected or [pid for pid in pooled if pid in tools.visible][:5]
         ranking = selected + [pid for pid in pooled if pid in tools.visible and pid not in selected]
         ranking += [pid for pid in pooled if pid not in ranking]
@@ -215,22 +222,24 @@ class IRCoTAnswerer:
             )
             generation_ids: list[str] = []
         else:
+            chosen = self.budget.fit(ranking) if self.budget is not None else ranking[:5]
             spine = AdvancedRagSpine(
                 DensePassageRetriever(self.passages, {question: ranking}),
                 HeuristicGrader(),
                 self.complete,
-                config=SpineConfig(top_k=len(ranking), evidence_budget=5, max_attempts=1),
+                config=SpineConfig(top_k=len(ranking), evidence_budget=max(1, len(chosen)), max_attempts=1),
                 policy=SingleShotPolicy(),
                 template=ANSWER_TEMPLATE,
                 max_chars=None,
             )
             result = await asyncio.to_thread(spine.answer, query_id, question)
-            generation_ids = ranking[:5]
+            generation_ids = chosen
         self.traces[query_id] = {
             "steps": tools.trace,
             "stop_reason": stop,
             "retrieved_ids": pooled,
             "generation_ids": generation_ids,
+            **({"generation_tokens": self.budget.used(generation_ids)} if self.budget is not None else {}),
             "raw_answer": result.answer.raw,
         }
         return result

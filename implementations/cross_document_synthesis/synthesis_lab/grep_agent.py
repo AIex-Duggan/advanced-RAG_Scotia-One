@@ -31,6 +31,7 @@ from aieng.advanced_rag.pipeline.grading import HeuristicGrader
 from aieng.advanced_rag.pipeline.spine import AdvancedRagSpine, SpineConfig, SpineResult
 from aieng.advanced_rag.retrieval.interface import ScopeUnsupported
 
+from .budget import TokenBudget
 from .dense_baseline import ANSWER_TEMPLATE, DensePassageRetriever
 
 
@@ -72,6 +73,8 @@ class GrepAgentAnswerer:
         ``search(query, k)`` for arms that offer ``search``.
     evidence_budget : int, optional
         Opened passages handed to the answer spine, as every method gets five.
+    budget : TokenBudget, optional
+        D2: fill the context in the same order up to a token budget instead.
     timeout : float, optional
         Seconds before a question's agent run is abandoned as a failure.
     """
@@ -87,6 +90,7 @@ class GrepAgentAnswerer:
         arm: ArmConfig = GREP_AGENT_ARM,
         search: Callable[[str, int], list[tuple[str, float]]] | None = None,
         evidence_budget: int = 5,
+        budget: TokenBudget | None = None,
         timeout: float = 300,
     ) -> None:
         if len({p.passage_id for p in passages}) != len(passages):
@@ -96,7 +100,7 @@ class GrepAgentAnswerer:
         self.complete, self.run_session = complete, run_session
         self.model, self.arm = model, arm
         self.session_options = dict(session_options or {})
-        self.evidence_budget, self.timeout = evidence_budget, timeout
+        self.evidence_budget, self.budget, self.timeout = evidence_budget, budget, timeout
         self.traces: dict[str, dict[str, Any]] = {}
 
     def answer(self, query_id: str, question: str, scope: str | None = None) -> SpineResult:
@@ -121,7 +125,7 @@ class GrepAgentAnswerer:
         read = ordered_unique(run.read_ids)
         seen = ordered_unique(run.seen_ids)
         ranking = ordered_unique([*read, *seen])
-        selected = ranking[: self.evidence_budget]
+        selected = self.budget.fit(ranking) if self.budget is not None else ranking[: self.evidence_budget]
         stop = "model_call_limit" if run.exhausted else ("answered" if selected else "no_evidence")
         if not selected:
             result = SpineResult(query_id, question, GroundedAnswer.abstain(query_id, stop), evidence=())
@@ -130,7 +134,7 @@ class GrepAgentAnswerer:
                 DensePassageRetriever(self.passages, {question: selected}),
                 HeuristicGrader(),
                 self.complete,
-                config=SpineConfig(top_k=len(selected), evidence_budget=self.evidence_budget, max_attempts=1),
+                config=SpineConfig(top_k=len(selected), evidence_budget=len(selected), max_attempts=1),
                 policy=SingleShotPolicy(),
                 template=ANSWER_TEMPLATE,
                 max_chars=None,
@@ -141,6 +145,7 @@ class GrepAgentAnswerer:
             "stop_reason": stop,
             "retrieved_ids": ranking,
             "generation_ids": selected,
+            **({"generation_tokens": self.budget.used(selected)} if self.budget is not None else {}),
             "read_ids": read,
             "seen_ids": seen,
             "agent_answer": run.answer,
