@@ -433,3 +433,27 @@ def test_summary_reports_each_evidence_structure():
     report = summarize(questions, rows)
     assert report["structure:single-hop"]["questions"] == 1
     assert report["structure:in-doc multi-hop"]["metrics"]["exact_match"] == 0.0
+
+
+# V-D6: Langfuse labels single out one person's run in the shared project.
+
+
+def test_trace_labels_tag_owner_experiment_and_chunks():
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from run_benchmark import OPTIONAL_TRACED_SCORES, TRACED_SCORES, trace_labels  # noqa: PLC0415
+
+    corpus = Corpus(
+        "fintrac-train",
+        (),
+        (),
+        {"chunks": "fintrac-chunk-v2/c1500-o0", "corpus_sha256": "abc", "annotations_sha256": None, "split": "train"},
+    )
+    models = SimpleNamespace(generation=SimpleNamespace(model="Qwen3_6-35B-A3B"))
+    tags, metadata = trace_labels(corpus, "dense", models, owner="zoey", experiment="E1")
+    assert tags == ["ri2", "fintrac-train", "dense", "owner:zoey", "exp:E1", "chunks:fintrac-chunk-v2/c1500-o0"]
+    assert metadata["corpus_sha256"] == "abc" and "annotations_sha256" not in metadata
+    assert metadata["git_revision"]
+    bare, _ = trace_labels(Corpus("musique", (), (), {}), "dense", models)
+    assert bare == ["ri2", "musique", "dense"]
+    assert not set(TRACED_SCORES) & set(OPTIONAL_TRACED_SCORES)

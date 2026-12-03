@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
+import subprocess
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -49,6 +51,60 @@ TRACED_SCORES = (
     "abstained",
     "failure",
 )
+
+#: Scores sent too when the corpus provides them (FINTRAC): the primary answer
+#: metric and its companions (decision 10) and evidence-span coverage (decision 8).
+OPTIONAL_TRACED_SCORES = (
+    "item_recall",
+    "item_precision",
+    "item_f1",
+    "generation_span_coverage",
+    "generation_all_spans_covered",
+)
+
+
+def git_revision() -> str:
+    """Return the checked-out commit, with ``-dirty`` when the tree has edits."""
+    try:
+        done = subprocess.run(
+            ["git", "describe", "--always", "--dirty"], cwd=LAB_DIR, capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return done.stdout.strip()
+
+
+def trace_labels(
+    corpus: Corpus, method: str, models: ModelSet, *, owner: str | None = None, experiment: str | None = None
+) -> tuple[list[str], dict[str, Any]]:
+    """Return the Langfuse tags and metadata for one run.
+
+    Tags are what the shared project filters on: ``owner:<name>`` and
+    ``exp:<name>`` single out one person's experiment, ``chunks:<key>`` one chunk
+    config. Metadata pins what the run read: corpus revision and digests,
+    questions and annotations digests, and the code revision. None of it enters
+    the experiment spec, so it never changes a run's resume identity.
+    """
+    provenance = corpus.provenance
+    tags = ["ri2", corpus.name, method]
+    if owner:
+        tags.append(f"owner:{owner}")
+    if experiment:
+        tags.append(f"exp:{experiment}")
+    if provenance.get("chunks"):
+        tags.append(f"chunks:{provenance['chunks']}")
+    metadata: dict[str, Any] = {
+        "corpus": corpus.name,
+        "method": method,
+        "generation_model": models.generation.model,
+        "owner": owner,
+        "experiment": experiment,
+        "git_revision": git_revision(),
+    }
+    for key in ("chunks", "revision", "corpus_sha256", "questions_sha256", "annotations_sha256", "split"):
+        if provenance.get(key) is not None:
+            metadata[key] = provenance[key]
+    return tags, metadata
 
 
 def experiment_spec(
@@ -140,13 +196,16 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     response_cache: Path | None = None,
     models: ModelSet | None = None,
     tracer: RunTracer | None = None,
+    owner: str | None = None,
+    experiment: str | None = None,
 ) -> dict[str, Any]:
     """Execute or resume a matched run, retaining failures with zero credit.
 
     Each question is its own Langfuse trace, named ``<corpus>/<method>/<id>``
     and carrying that question's scores, grouped into one session per run. Pass
-    a ``tracer`` to set the session, or leave it None for a new one. All of it
-    is skipped without Langfuse keys.
+    a ``tracer`` to set the session, or leave it None for a new one tagged by
+    :func:`trace_labels` (``owner`` and ``experiment`` label the run in the
+    shared project). All of it is skipped without Langfuse keys.
     """
     if workers < 1:
         raise ValueError("workers must be positive")
@@ -206,10 +265,11 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     started = time.perf_counter()
     # One trace per question, grouped into one Langfuse session for the run.
     # The run-wide tags and metadata are what Langfuse filters methods on.
+    tags, metadata = trace_labels(corpus, method, models, owner=owner, experiment=experiment)
     tracer = tracer or RunTracer(
         f"{corpus.name}/{method}",
-        tags=["ri2", corpus.name, method],
-        metadata={"corpus": corpus.name, "method": method, "generation_model": models.generation.model},
+        tags=tags,
+        metadata=metadata,
         session_id=f"ri2-{corpus.name}-{method}-{time.strftime('%Y%m%d-%H%M%S')}",
     )
 
@@ -222,8 +282,8 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
             with tracer.question(
                 q.question_id,
                 question=q.question,
-                tags=[q.category],
-                metadata={"category": q.category, "wording": q.wording},
+                tags=[q.category, *([f"structure:{q.structure}"] if q.structure else [])],
+                metadata={"category": q.category, "wording": q.wording, "structure": q.structure or None},
             ) as traced:
                 with meter.question(q.question_id):
                     try:
@@ -281,7 +341,8 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                 # The same per-question scores that summarize() averages into
                 # the report. They are sent when the trace closes.
                 scores = question_scores(q, row)
-                traced.score({name: scores[name] for name in TRACED_SCORES}, comment=row["stop_reason"])
+                sent = [*TRACED_SCORES, *(name for name in OPTIONAL_TRACED_SCORES if name in scores)]
+                traced.score({name: scores[name] for name in sent}, comment=row["stop_reason"])
             row["usage"] = meter.per_question()[q.question_id].to_dict()
             row["elapsed_seconds"] = time.perf_counter() - begin
             report["records"].append(row)
@@ -323,8 +384,8 @@ def select_shared_300(corpus: Corpus) -> Corpus:
     return replace(corpus, questions=selected)
 
 
-def main() -> None:
-    """Require explicit live execution; saved reports can be inspected offline."""
+def build_parser() -> argparse.ArgumentParser:
+    """Return the command-line parser for :func:`main`."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument(
@@ -355,6 +416,18 @@ def main() -> None:
         "--chunk-overlap", type=int, help="FINTRAC only: characters repeated across passages (default 0)"
     )
     parser.add_argument("--article-ruling", type=Path)
+    parser.add_argument(
+        "--owner",
+        default=os.environ.get("ADVANCED_RAG_OWNER"),
+        help="Langfuse tag owner:<name> to filter your runs in the shared project (default $ADVANCED_RAG_OWNER)",
+    )
+    parser.add_argument("--experiment", help="Langfuse tag exp:<name>, e.g. E1-dense-baseline")
+    return parser
+
+
+def main() -> None:
+    """Require explicit live execution; saved reports can be inspected offline."""
+    parser = build_parser()
     args = parser.parse_args()
     if args.per_category < 0 or args.workers < 1:
         parser.error("selection must be non-negative and workers positive")
@@ -405,6 +478,8 @@ def main() -> None:
                     workers=args.workers,
                     response_cache=args.response_cache_dir,
                     models=models,
+                    owner=args.owner,
+                    experiment=args.experiment,
                 )
             )
         finally:
