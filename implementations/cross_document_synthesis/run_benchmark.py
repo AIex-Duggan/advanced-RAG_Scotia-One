@@ -7,14 +7,14 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from aieng.advanced_rag import spend
 from aieng.advanced_rag.agents.tools import ToolFunction
-from aieng.advanced_rag.evaluation import JUDGE_SCORES, RunJudge
+from aieng.advanced_rag.evaluation import RunJudge, judge_summary
 from aieng.advanced_rag.metering import UsageMeter
 from aieng.advanced_rag.models import ModelSet, choose_models
 from aieng.advanced_rag.proxy import resolve_api_key, resolve_base_url
@@ -344,22 +344,6 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     report["execution_wall_seconds"] = report.get("execution_wall_seconds", 0) + time.perf_counter() - started
     write_json(output, report)
     return report
-
-
-def judge_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Average the judge's verdicts over every question in the run.
-
-    Failed runs and unreadable verdicts stay in the denominator with no credit,
-    as ``summarize`` treats failures, and are counted in ``unjudged``.
-    """
-    verdicts = [row.get("judge") for row in records]
-    judged = [v for v in verdicts if v]
-    total = len(records) or 1
-    return {
-        **{name: sum(bool(v[name.removeprefix("judge_")]) for v in judged) / total for name in JUDGE_SCORES},
-        "judged": len(judged),
-        "unjudged": len(records) - len(judged),
-    }
 
 
 def select_shared_300(corpus: Corpus) -> Corpus:

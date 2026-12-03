@@ -1,7 +1,10 @@
 """Chart the performance recorded in ``run_benchmark.py`` reports.
 
-Give it one or more ``*_judged.json`` reports, or folders holding them. Each
-report gets a folder named after the file, beside this script::
+Give it one or more reports, or folders holding them: a folder contributes its
+``*_scored.json`` reports (re-judged with a 0-100 score by
+``python -m aieng.advanced_rag.evaluation.run_judge``) and any
+``*_judged.json`` report that has no scored version. Each report gets a folder
+named after the file, beside this script::
 
     visualisations/<report name>/
         overview.png            headline scores for the run
@@ -9,11 +12,20 @@ report gets a folder named after the file, beside this script::
         recall_precision_at_k.png  recall@k and precision@k, overall and per category
         rank_distribution.png   where the gold passages landed in the ranking
         category_heatmap.png    every metric for every question category
+        complexity_scores.png   0-100 score binned by how complex each question is
         umap_projection.png     passages and questions in embedding space
         per_question.csv        the table behind the charts, one row per question
+        complexity.csv          the table behind complexity_scores.png
 
 When two or more reports on the same corpus are given, a
 ``comparison_<corpus>/`` folder sets them side by side as well.
+
+Complexity is binned three ways: by how many gold passages a question needs
+(its hops), by how many distinct source documents those passages come from
+(FINTRAC publications, Wikipedia articles), and by the corpus's own question
+category. Bins with fewer than ``MIN_BIN`` questions merge into the bin below,
+labelled ``n+``. The score is the judge's 0-100 ``score``; a report without
+one shows the share judged correct (or exact match) on the same 0-100 scale.
 
 Run from the repository root::
 
@@ -84,8 +96,11 @@ BLUE_RAMP = (
 SEQUENTIAL = LinearSegmentedColormap.from_list("blue", BLUE_RAMP)
 
 #: Metrics shown in the overview and heatmaps, in reading order. Judge metrics
-#: are dropped for a report that was not judged.
+#: are dropped for a report that was not judged, and the 0-100 judge score for
+#: one judged before the score existed. Every metric is stored on a 0-1 scale;
+#: the score is shown out of 100.
 METRICS: tuple[tuple[str, str], ...] = (
+    ("judge_score", "Judge score (0-100)"),
     ("judge_correct", "Judge: correct"),
     ("judge_grounded", "Judge: grounded"),
     ("exact_match", "Exact match"),
@@ -97,7 +112,16 @@ METRICS: tuple[tuple[str, str], ...] = (
     ("answered_with_valid_citations", "Valid citations"),
     ("abstained", "Abstained"),
 )
-JUDGE_METRICS = {"judge_correct", "judge_grounded"}
+JUDGE_METRICS = {"judge_score", "judge_correct", "judge_grounded"}
+
+#: Question-level scores copied into per_question.csv.
+SCORE_FIELDS = (
+    "generation_all_supports", "exact_match", "token_f1", "recall_at_5", "recall_at_10", "recall_at_20",
+    "answered_with_valid_citations",
+)  # fmt: skip
+
+#: A complexity bin with fewer questions than this merges into the bin below.
+MIN_BIN = 5
 
 
 def _font() -> str:
@@ -145,6 +169,17 @@ class Row:
     gold_ranks: dict[str, int]
     verdict: dict[str, Any] | None
     failed: bool
+    documents: int = 0  # distinct source documents the gold passages come from
+
+    @property
+    def hops(self) -> int:
+        """Gold passages the question needs: MuSiQue's hop count, FINTRAC's evidence count."""
+        return len(self.gold)
+
+    @property
+    def score(self) -> int | None:
+        """The judge's 0-100 score, or None without a verdict or a score."""
+        return None if self.verdict is None else self.verdict.get("score")
 
     @property
     def correct(self) -> bool | None:
@@ -193,6 +228,34 @@ class Run:
         return "judge" in self.report["spec"]
 
     @property
+    def scored(self) -> bool:
+        """Whether the judge gave 0-100 scores (reports judged before the score existed did not)."""
+        return any(r.score is not None for r in self.rows)
+
+    def has(self, metric: str) -> bool:
+        if metric == "judge_score":
+            return self.scored
+        return self.judged or metric not in JUDGE_METRICS
+
+    @property
+    def measure(self) -> str:
+        """What complexity_value measures, for chart labels."""
+        if self.scored:
+            return "Judge score (0-100)"
+        return "Judged correct (%)" if self.judged else "Exact match (%)"
+
+    def complexity_value(self, row: Row) -> float:
+        """A row's 0-100 quality: the judge's score, else correct or exact match x100.
+
+        A failed run or a verdict without a score earns zero, as everywhere else.
+        """
+        if self.scored:
+            return float(row.score or 0)
+        if self.judged:
+            return 100.0 * bool(row.correct)
+        return 100.0 * row.scores["exact_match"]
+
+    @property
     def depth(self) -> int:
         return max((len(r.ranked) for r in self.rows), default=0) or self.report["spec"]["bounds"]["retrieval_depth"]
 
@@ -206,6 +269,8 @@ class Run:
 
     def value(self, row: Row, metric: str) -> float:
         """A row's score; a missing verdict earns no judge credit, as in run_benchmark."""
+        if metric == "judge_score":
+            return (row.score or 0) / 100
         if metric == "judge_correct":
             return float(bool(row.correct))
         if metric == "judge_grounded":
@@ -213,7 +278,7 @@ class Run:
         return row.scores[metric]
 
     def metrics(self) -> list[tuple[str, str]]:
-        return [(k, label) for k, label in METRICS if self.judged or k not in JUDGE_METRICS]
+        return [(k, label) for k, label in METRICS if self.has(k)]
 
     def mean(self, metric: str, rows: list[Row] | None = None) -> float:
         rows = self.rows if rows is None else rows
@@ -221,6 +286,17 @@ class Run:
 
     def by_category(self) -> dict[str, list[Row]]:
         return {c: [r for r in self.rows if r.question.category == c] for c in self.categories}
+
+
+def source_document(passage_id: str, titles: dict[str, str]) -> str:
+    """The document a passage belongs to.
+
+    A three-part identifier names it (``fintrac::operation/dpms::015`` is
+    publication ``operation/dpms``; its title is only the section's). Otherwise
+    the passage title is the document, as for MuSiQue's Wikipedia articles.
+    """
+    parts = passage_id.split("::")
+    return parts[1] if len(parts) >= 3 else titles.get(passage_id, passage_id)
 
 
 def load_run(path: Path, name: str, corpora: dict[str, Corpus], args: argparse.Namespace) -> Run:
@@ -240,6 +316,7 @@ def load_run(path: Path, name: str, corpora: dict[str, Corpus], args: argparse.N
             f"{path}: {len(missing)} question(s) are not in the {corpus_name} corpus, e.g. {missing[0]}. "
             "Was the run made with --rewrites?"
         )
+    titles = {p.passage_id: p.title for p in corpus.passages}
     rows = []
     for rec in report["records"]:
         q = by_id[rec["question_id"]]
@@ -259,6 +336,7 @@ def load_run(path: Path, name: str, corpora: dict[str, Corpus], args: argparse.N
                 gold_ranks={g: positions[g] for g in gold if g in positions},
                 verdict=rec.get("judge") or None,
                 failed=failed,
+                documents=len({source_document(g, titles) for g in gold}),
             )
         )
     order = {q.question_id: i for i, q in enumerate(corpus.questions)}
@@ -310,6 +388,13 @@ def pct(value: float) -> str:
     return "–" if np.isnan(value) else f"{value:.0%}"
 
 
+def fmt_metric(metric: str, value: float) -> str:
+    """A metric's 0-1 value as shown: the judge score out of 100, the rest as a share."""
+    if metric == "judge_score" and not np.isnan(value):
+        return f"{value * 100:.0f}"
+    return pct(value)
+
+
 # --------------------------------------------------------------------------
 # Per-report charts
 # --------------------------------------------------------------------------
@@ -320,8 +405,8 @@ def plot_overview(run: Run, out: Path) -> None:
     fig, ax = plt.subplots(figsize=(8, 0.42 * len(metrics) + 1.3))
     y = np.arange(len(metrics))[::-1]
     ax.barh(y, values, height=0.55, color=SERIES[0], edgecolor=SURFACE, linewidth=1)
-    for yi, v in zip(y, values, strict=True):
-        ax.text(v + 0.012, yi, pct(v), va="center", ha="left", color=INK, fontsize=9)
+    for yi, v, (key, _) in zip(y, values, metrics, strict=True):
+        ax.text(v + 0.012, yi, fmt_metric(key, v), va="center", ha="left", color=INK, fontsize=9)
     ax.set_yticks(y, [label for _, label in metrics], color=INK)
     ax.set_xlim(0, 1.08)
     ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
@@ -463,7 +548,8 @@ def plot_rank_distribution(run: Run, out: Path) -> None:
     """Where the first gold passage ranked (split by judge verdict) and where every gold passage ranked."""
     depth = run.depth
     bins = np.append(np.arange(1, depth + 1), depth + 2)  # "not retrieved" sits one gap to the right
-    labels = [str(k) for k in range(1, depth + 1)] + ["Not\nfound"]
+    # Agents can return 40+ passages; past 20 ranks, label only 1 and every fifth.
+    labels = [str(k) if depth <= 20 or k == 1 or k % 5 == 0 else "" for k in range(1, depth + 1)] + ["Not\nfound"]
 
     def slot(rank: int | None) -> int:
         return depth if rank is None else rank - 1
@@ -511,12 +597,14 @@ def plot_rank_distribution(run: Run, out: Path) -> None:
     save(fig, out / "rank_distribution.png")
 
 
-def _heatmap(ax: plt.Axes, values: np.ndarray, rows: list[str], cols: list[str]) -> Any:
+def _heatmap(ax: plt.Axes, values: np.ndarray, rows: list[str], cols: list[str], keys: list[str] | None = None) -> Any:
+    """Shade 0-1 values; ``keys`` names each column's metric for its number format."""
     image = ax.imshow(values, cmap=SEQUENTIAL, vmin=0, vmax=1, aspect="auto")
     for i in range(values.shape[0]):
         for j in range(values.shape[1]):
             v = values[i, j]
-            ax.text(j, i, pct(v), ha="center", va="center", fontsize=8.5,
+            text = fmt_metric(keys[j], v) if keys else pct(v)
+            ax.text(j, i, text, ha="center", va="center", fontsize=8.5,
                     color=SURFACE if not np.isnan(v) and v > 0.55 else INK)  # fmt: skip
     ax.set_xticks(range(len(cols)), cols, rotation=35, ha="right", color=INK)
     ax.set_yticks(range(len(rows)), rows, color=INK)
@@ -534,13 +622,180 @@ def plot_category_heatmap(run: Run, out: Path) -> None:
     values = np.array([[run.mean(k, rows) for k, _ in metrics] for rows in groups.values()])
     names = [f"{name} (n={len(rows)})" for name, rows in groups.items()]
     fig, ax = plt.subplots(figsize=(1.0 * len(metrics) + 2.5, 0.5 * len(names) + 2.2))
-    image = _heatmap(ax, values, names, [label for _, label in metrics])
+    image = _heatmap(ax, values, names, [label for _, label in metrics], [k for k, _ in metrics])
     ax.axhline(0.5, color=INK, linewidth=1.2)
     bar = fig.colorbar(image, ax=ax, fraction=0.025, pad=0.02, format=matplotlib.ticker.PercentFormatter(1.0))
     bar.outline.set_visible(False)
     bar.ax.tick_params(length=0, labelsize=8)
     header(fig, run.title, "Per-category heatmap. Share of questions; for 'Abstained', lower is usually better.")
     save(fig, out / "category_heatmap.png")
+
+
+def count_bins(counts: list[int]) -> dict[int, str]:
+    """Label each count, merging thin bins at the top into the bin below.
+
+    Counts are binned as they are (1, 2, 3, ...) until a bin at the top holds
+    fewer than ``MIN_BIN`` questions; that bin merges downwards and the merged
+    bin reads ``2+``. At most four bins are kept, so a long tail ends in ``4+``.
+    """
+    sizes = Counter(counts)
+    groups = [[value] for value in sorted(sizes)]
+    while len(groups) > 1 and sum(sizes[v] for v in groups[-1]) < MIN_BIN:
+        tail = groups.pop()
+        groups[-1].extend(tail)
+    while len(groups) > 4:
+        tail = groups.pop()
+        groups[-1].extend(tail)
+    return {v: str(g[0]) if len(g) == 1 else f"{g[0]}+" for g in groups for v in g}
+
+
+def complexity_binnings(rows: list[Row], categories: list[str]) -> list[tuple[str, list[tuple[str, set[str]]]]]:
+    """The three ways questions are binned, each as ordered (label, question ids).
+
+    Bins come from the questions themselves, so runs on one corpus share them.
+    """
+    unique = list({r.question.question_id: r for r in rows}.values())
+    binnings: list[tuple[str, list[tuple[str, set[str]]]]] = []
+    for title, count in (
+        ("Gold passages needed (hops)", lambda r: r.hops),
+        ("Source documents needed", lambda r: r.documents),
+    ):
+        labels = count_bins([count(r) for r in unique])
+        ordered = list(dict.fromkeys(labels[c] for c in sorted(labels)))
+        binnings.append(
+            (title, [(lab, {r.question.question_id for r in unique if labels[count(r)] == lab}) for lab in ordered])
+        )
+    present = [c for c in categories if any(r.question.category == c for r in unique)]
+    binnings.append(
+        ("Question category", [(c, {r.question.question_id for r in unique if r.question.category == c}) for c in present])
+    )
+    return binnings
+
+
+def bootstrap_ci(values: np.ndarray, draws: int = 2000) -> tuple[float, float]:
+    """95% percentile bootstrap interval for a mean, with a fixed seed so charts are stable."""
+    if len(values) < 2:
+        return (float(values.mean()), float(values.mean())) if len(values) else (np.nan, np.nan)
+    rng = np.random.default_rng(0)
+    means = values[rng.integers(0, len(values), (draws, len(values)))].mean(axis=1)
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def complexity_table(run: Run, binnings: list[tuple[str, list[tuple[str, set[str]]]]]) -> list[dict[str, Any]]:
+    """Mean 0-100 quality per bin, with its interval and the share judged correct."""
+    table = []
+    for binning, bins in binnings:
+        for label, ids in bins:
+            rows = [r for r in run.rows if r.question.question_id in ids]
+            values = np.array([run.complexity_value(r) for r in rows])
+            low, high = bootstrap_ci(values)
+            table.append(
+                {
+                    "run": run.name,
+                    "method": run.method,
+                    "binning": binning,
+                    "bin": label,
+                    "questions": len(rows),
+                    "measure": run.measure,
+                    "mean": round(float(values.mean()), 2) if len(values) else "",
+                    "ci_low": round(low, 2),
+                    "ci_high": round(high, 2),
+                    "judged_correct_pct": round(100 * run.mean("judge_correct", rows), 1) if run.judged else "",
+                }
+            )
+    return table
+
+
+def write_complexity_table(table: list[dict[str, Any]], path: Path) -> None:
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(table[0]))
+        writer.writeheader()
+        writer.writerows(table)
+    print(f"  wrote {path}")
+
+
+def _complexity_note(runs: list[Run]) -> str:
+    note = f"Mean per bin with its 95% bootstrap interval. Bins under {MIN_BIN} questions merge into the bin below."
+    if not all(run.scored for run in runs):
+        note += " No 0-100 judge score in this report: run run_judge.py to add one."
+    return note
+
+
+def plot_complexity(run: Run, out: Path) -> None:
+    """How quality changes as questions need more passages, more documents, or another kind of reasoning."""
+    binnings = complexity_binnings(run.rows, run.categories)
+    table = complexity_table(run, binnings)
+    overall = float(np.mean([run.complexity_value(r) for r in run.rows]))
+    rng = np.random.default_rng(1)
+    widths = [max(len(bins), 2) for _, bins in binnings]
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.8), sharey=True, gridspec_kw={"width_ratios": widths})
+    for ax, (binning, bins) in zip(axes, binnings, strict=True):
+        cells = [t for t in table if t["binning"] == binning]
+        x = np.arange(len(bins))
+        means = np.array([c["mean"] if c["mean"] != "" else np.nan for c in cells], dtype=float)
+        ax.bar(x, means, width=0.55, color=SERIES[0], edgecolor=SURFACE, linewidth=1, zorder=2)
+        errors = np.array([[m - c["ci_low"], c["ci_high"] - m] for m, c in zip(means, cells, strict=True)]).T
+        ax.errorbar(x, means, yerr=errors, fmt="none", ecolor=INK, elinewidth=1, capsize=3, zorder=4)
+        for xi, (_, ids) in zip(x, bins, strict=True):
+            values = [run.complexity_value(r) for r in run.rows if r.question.question_id in ids]
+            jitter = rng.uniform(-0.17, 0.17, len(values))
+            ax.scatter(xi + jitter, values, s=9, color=INK_2, alpha=0.45, linewidth=0, zorder=3)
+        for xi, m, c in zip(x, means, cells, strict=True):
+            if not np.isnan(m):
+                ax.text(xi + 0.31, m, f"{m:.0f}", va="center", ha="left", fontsize=9, color=INK, fontweight="bold")
+        ax.axhline(overall, color=AXIS, linewidth=1, zorder=1)
+        ax.set_xticks(x, [f"{label}\nn={c['questions']}" for (label, _), c in zip(bins, cells, strict=True)], color=INK)
+        ax.set_xlim(-0.6, len(bins) - 0.4)
+        ax.set_title(binning, loc="left", fontsize=10)
+        style(ax, grid="y")
+    axes[0].set_ylim(0, 108)
+    axes[0].set_ylabel(run.measure)
+    axes[-1].text(1.0, overall, f" all\n {overall:.0f}", transform=axes[-1].get_yaxis_transform(),
+                  va="center", ha="left", fontsize=8, color=INK_2)  # fmt: skip
+    header(fig, run.title, f"{run.measure} by question complexity; dots are single questions. "
+           + _complexity_note([run]), room=0.25)  # fmt: skip
+    fig.subplots_adjust(wspace=0.12)
+    save(fig, out / "complexity_scores.png")
+    write_complexity_table(table, out / "complexity.csv")
+
+
+def plot_compare_complexity(runs: list[Run], out: Path) -> None:
+    """Each run's 0-100 quality per complexity bin, side by side."""
+    rows = [r for run in runs for r in run.rows]
+    categories = list(dict.fromkeys(c for run in runs for c in run.categories))
+    binnings = complexity_binnings(rows, categories)
+    tables = {run.name: complexity_table(run, binnings) for run in runs}
+    colors = run_colors(runs)
+    measures = {run.measure for run in runs}
+    measure = measures.pop() if len(measures) == 1 else "Score (0-100; see complexity_by_run.csv)"
+    widths = [max(len(bins), 2) for _, bins in binnings]
+    fig, axes = plt.subplots(1, 3, figsize=(14, 5.0), sharey=True, gridspec_kw={"width_ratios": widths})
+    band = 0.8 / len(runs)
+    for ax, (binning, bins) in zip(axes, binnings, strict=True):
+        x = np.arange(len(bins))
+        for i, run in enumerate(runs):
+            cells = [t for t in tables[run.name] if t["binning"] == binning]
+            means = np.array([c["mean"] if c["mean"] != "" else np.nan for c in cells], dtype=float)
+            offset = -0.4 + band * (i + 0.5)
+            ax.bar(x + offset, means, width=band * 0.85, color=colors[run.name], edgecolor=SURFACE, linewidth=1,
+                   label=run_label(run), zorder=2)  # fmt: skip
+            errors = np.array([[m - c["ci_low"], c["ci_high"] - m] for m, c in zip(means, cells, strict=True)]).T
+            ax.errorbar(x + offset, means, yerr=errors, fmt="none", ecolor=INK_2, elinewidth=0.9, capsize=2, zorder=3)
+        sizes = [len(ids) for _, ids in bins]
+        ax.set_xticks(x, [f"{label}\nn={n}" for (label, _), n in zip(bins, sizes, strict=True)], color=INK)
+        ax.set_xlim(-0.6, len(bins) - 0.4)
+        ax.set_title(binning, loc="left", fontsize=10)
+        style(ax, grid="y")
+    axes[0].set_ylim(0, 105)
+    axes[0].set_ylabel(measure)
+    columns = min(len(runs), 5)
+    axes[0].legend(loc="lower left", bbox_to_anchor=(0, 1.08), ncol=columns, fontsize=8.5)
+    legend_rows = -(-len(runs) // columns)
+    header(fig, f"Complexity comparison on {runs[0].corpus.name}", _complexity_note(runs),
+           room=0.45 + 0.25 * (legend_rows - 1))  # fmt: skip
+    fig.subplots_adjust(wspace=0.12)
+    save(fig, out / "complexity_by_run.png")
+    write_complexity_table([t for run in runs for t in tables[run.name]], out / "complexity_by_run.csv")
 
 
 def plot_umap(run: Run, out: Path, cache_dir: Path) -> None:
@@ -606,9 +861,8 @@ def write_table(run: Run, out: Path) -> None:
     path = out / "per_question.csv"
     fields = [
         "question_id", "category", "question", "answer", "reference", "stop_reason", "failure",
-        "judge_correct", "judge_grounded", "judge_abstained", "judge_reason", "retrieval_quadrant",
-        "gold_passages", "first_gold_rank", "gold_ranks", "generation_all_supports",
-        "exact_match", "token_f1", "recall_at_5", "recall_at_10", "recall_at_20", "answered_with_valid_citations",
+        "judge_score", "judge_correct", "judge_grounded", "judge_abstained", "judge_reason", "retrieval_quadrant",
+        "gold_passages", "source_documents", "first_gold_rank", "gold_ranks", *SCORE_FIELDS,
     ]  # fmt: skip
     with path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -625,15 +879,17 @@ def write_table(run: Run, out: Path) -> None:
                     "reference": " | ".join(r.question.answers),
                     "stop_reason": r.record.get("stop_reason", ""),
                     "failure": (r.record.get("failure") or {}).get("type", ""),
+                    "judge_score": "" if r.score is None else r.score,
                     "judge_correct": "" if r.verdict is None else r.verdict["correct"],
                     "judge_grounded": "" if r.verdict is None else r.verdict["grounded"],
                     "judge_abstained": "" if r.verdict is None else r.verdict["abstained"],
                     "judge_reason": "" if r.verdict is None else r.verdict.get("reason", ""),
                     "retrieval_quadrant": quadrant.replace("\n", " "),
-                    "gold_passages": len(r.gold),
+                    "gold_passages": r.hops,
+                    "source_documents": r.documents,
                     "first_gold_rank": r.first_gold_rank or "",
                     "gold_ranks": " ".join(str(r.gold_ranks.get(g, "-")) for g in r.gold),
-                    **{k: r.scores[k] for k in fields[15:]},
+                    **{k: r.scores[k] for k in SCORE_FIELDS},
                 }
             )
     print(f"  wrote {path}")
@@ -646,9 +902,13 @@ def run_colors(runs: list[Run]) -> dict[str, str]:
     return {run.name: SERIES[i % len(SERIES)] for i, run in enumerate(runs)}
 
 
+def run_label(run: Run, sep: str = " ") -> str:
+    """A run's name, with its method added only when the name does not already say it."""
+    return run.name if run.method in run.name else f"{run.name}{sep}({run.method})"
+
+
 def plot_compare_metrics(runs: list[Run], out: Path) -> None:
-    judged = all(r.judged for r in runs)
-    metrics = [(k, label) for k, label in METRICS if judged or k not in JUDGE_METRICS]
+    metrics = [(k, label) for k, label in METRICS if all(run.has(k) for run in runs)]
     colors = run_colors(runs)
     fig, ax = plt.subplots(figsize=(9, 0.32 * len(metrics) * len(runs) + 1.8))
     band = 0.8 / len(runs)
@@ -656,13 +916,16 @@ def plot_compare_metrics(runs: list[Run], out: Path) -> None:
     for i, run in enumerate(runs):
         values = [run.mean(k) for k, _ in metrics]
         ax.barh(y + 0.4 - band * (i + 0.5), values, height=band * 0.85, color=colors[run.name],
-                edgecolor=SURFACE, linewidth=1, label=f"{run.name} ({run.method})")  # fmt: skip
+                edgecolor=SURFACE, linewidth=1, label=run_label(run))  # fmt: skip
     ax.set_yticks(y, [label for _, label in metrics], color=INK)
     ax.set_xlim(0, 1)
     ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
     style(ax, grid="x")
-    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=min(len(runs), 4), fontsize=8.5)
-    header(fig, f"Method comparison on {runs[0].corpus.name}", "Exact values in comparison.csv.")
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=min(len(runs), 5), fontsize=8.5)
+    note = "Exact values in comparison.csv."
+    if any(k == "judge_score" for k, _ in metrics):
+        note = "Judge score shown /100 on the same axis. " + note
+    header(fig, f"Method comparison on {runs[0].corpus.name}", note)
     save(fig, out / "metrics_by_run.png")
 
 
@@ -675,7 +938,7 @@ def plot_compare_recall(runs: list[Run], out: Path) -> None:
         ks = np.arange(1, run.depth + 1)
         for ax, part in zip(axes, (0, 1), strict=True):
             ax.plot(ks, np.mean([c[part] for c in curves], axis=0), color=colors[run.name], linewidth=1.8,
-                    label=f"{run.name} ({run.method})")  # fmt: skip
+                    label=run_label(run))  # fmt: skip
     for ax, ylabel in zip(axes, ("Recall@k", "Precision@k"), strict=True):
         style(ax, grid="both")
         ax.set_ylim(0, 1.04)
@@ -737,7 +1000,7 @@ def plot_compare_questions(runs: list[Run], out: Path) -> None:
         ax.set_yticks(range(len(ids)), [q.split("::")[-1] for q in ids], fontsize=6.5, color=INK)
     else:
         ax.set_yticks([])
-    ax.set_xticks(range(len(runs)), [f"{run.name}\n({run.method})" for run in runs], color=INK)
+    ax.set_xticks(range(len(runs)), [run_label(run, "\n") for run in runs], color=INK)
     ax.xaxis.set_ticks_position("top")
     ax.set_xticks(np.arange(-0.5, len(runs)), minor=True)
     ax.grid(which="minor", axis="x", color=SURFACE, linewidth=3)
@@ -765,10 +1028,7 @@ def write_comparison_table(runs: list[Run], out: Path) -> None:
             for name, rows in {"overall": run.rows, **run.by_category()}.items():
                 writer.writerow(
                     [run.name, run.method, name, len(rows)]
-                    + [
-                        "" if k in JUDGE_METRICS and not run.judged else round(run.mean(k, rows), 4)
-                        for k, _ in METRICS
-                    ]
+                    + [round(run.mean(k, rows), 4) if run.has(k) else "" for k, _ in METRICS]
                 )
     print(f"  wrote {path}")
 
@@ -777,13 +1037,22 @@ def write_comparison_table(runs: list[Run], out: Path) -> None:
 # Entry point
 # --------------------------------------------------------------------------
 def collect(inputs: list[Path]) -> list[Path]:
-    """Expand folders to their *_judged.json reports, keeping the order given."""
+    """Expand folders to their reports, keeping the order given.
+
+    A folder contributes each ``*_scored.json`` report and each
+    ``*_judged.json`` report without a scored version beside it, since a scored
+    report holds the same answers re-judged.
+    """
     paths: list[Path] = []
     for item in inputs:
         if item.is_dir():
-            found = sorted(item.glob("*_judged.json"))
+            scored = {p.name.replace("_scored", "_judged") for p in item.glob("*_scored.json")}
+            found = sorted(
+                [*item.glob("*_scored.json"), *(p for p in item.glob("*_judged.json") if p.name not in scored)],
+                key=lambda p: p.name.replace("_scored", "_judged"),
+            )
             if not found:
-                print(f"no *_judged.json reports in {item}", file=sys.stderr)
+                print(f"no *_judged.json or *_scored.json reports in {item}", file=sys.stderr)
             paths.extend(found)
         elif item.is_file():
             paths.append(item)
@@ -800,7 +1069,7 @@ def folder_names(paths: list[Path]) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("reports", nargs="+", type=Path, help="report files, or folders of *_judged.json")
+    parser.add_argument("reports", nargs="+", type=Path, help="report files, or folders of *_scored/*_judged.json")
     parser.add_argument("--out-dir", type=Path, default=HERE, help="where report folders go (default: beside this script)")
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE.parent / "ri2-complete",
                         help="run_benchmark's --cache-dir: corpora and passage vectors")  # fmt: skip
@@ -826,6 +1095,7 @@ def main() -> None:
         plot_recall_precision(run, out)
         plot_rank_distribution(run, out)
         plot_category_heatmap(run, out)
+        plot_complexity(run, out)
         if not args.no_umap:
             plot_umap(run, out, args.cache_dir)
         write_table(run, out)
@@ -848,6 +1118,7 @@ def main() -> None:
         plot_compare_metrics(group, out)
         plot_compare_recall(group, out)
         plot_compare_categories(group, out)
+        plot_compare_complexity(group, out)
         plot_compare_questions(group, out)
         write_comparison_table(group, out)
 

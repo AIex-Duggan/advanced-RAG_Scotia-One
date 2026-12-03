@@ -39,7 +39,17 @@ from .metrics import (
     score_null_detection,
     score_retrieval,
 )
-from .run_judge import JUDGE_SCORES, RunJudge
+from .run_judge import (
+    JUDGE_SCORES,
+    JUDGE_VERDICTS,
+    SCORED_JUDGE_PROMPT,
+    RunJudge,
+    ScoredJudgement,
+    judge_summary,
+    parse_score,
+    rejudge_report,
+    rejudged_path,
+)
 
 
 ANSWER_TABLE_HEADER = TABLE_HEADER
@@ -48,7 +58,9 @@ __all__ = [
     "ANSWER_TABLE_HEADER",
     "COVERAGE_TABLE_HEADER",
     "JUDGE_SCORES",
+    "JUDGE_VERDICTS",
     "RETRIEVAL_TABLE_HEADER",
+    "SCORED_JUDGE_PROMPT",
     "TABLE_HEADER",
     "AnswerCase",
     "AnswerJudgement",
@@ -57,6 +69,7 @@ __all__ = [
     "NullReport",
     "RetrievalReport",
     "RunJudge",
+    "ScoredJudgement",
     "answer_with_budget",
     "budget_k",
     "hit_at_k",
@@ -64,11 +77,15 @@ __all__ = [
     "judge_answers",
     "judge_coverage",
     "judge_prompt",
+    "judge_summary",
     "ndcg_at_k",
     "parse_coverage_verdicts",
     "parse_judgement",
+    "parse_score",
     "recall_at_k",
     "reciprocal_rank",
+    "rejudge_report",
+    "rejudged_path",
     "retrieval_failure",
     "retrieved_chars",
     "score_null_detection",
