@@ -43,6 +43,10 @@ HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "fintrac" / "manifest.json"
 QUESTIONS = HERE / "fintrac" / "questions.json"
 ANNOTATIONS = HERE / "fintrac" / "questions-annotations.json"
+HARD_QUESTIONS = HERE / "fintrac" / "questions-hard.json"
+#: Question files, Aaron's first (decision 14).
+QUESTION_FILES = (QUESTIONS, HARD_QUESTIONS)
+HARD_PREFIX = "fintrac::h-"
 
 
 def _report_raw_only(slugs: list[str]) -> None:
@@ -127,19 +131,35 @@ def main() -> int:
 
 
 def _check_questions(snapshot: fintrac.Snapshot) -> int:
-    """Resolve the questions, then check publications, multi-hop gold and answers."""
+    """Resolve every question file, then check publications, splits, gold and answers.
+
+    Decision 14: questions.json is Aaron's and questions-hard.json is ours. Both
+    get the same checks, ids must be unique across them, our ids start with
+    ``fintrac::h-``, and the split rule uses the test publications recorded in
+    questions.json.
+    """
+    files = [path for path in QUESTION_FILES if path.exists()]
     annotations = fintrac.read_annotations(ANNOTATIONS)
-    questions = fintrac.load_questions(QUESTIONS, snapshot, annotations=annotations)
+    questions = fintrac.load_question_files(files, snapshot, annotations=annotations)
     print(f"Annotations applied: {len(annotations)} question(s) from {ANNOTATIONS.name}")
+    problems: list[str] = []
+    for path in files:
+        ids = set(fintrac.question_ids(path))
+        mine = [q for q in questions if q.question_id in ids]
+        counts = Counter((q.split, q.category) for q in mine)
+        shapes = Counter(q.structure for q in mine)
+        print(f"{path.name}: {len(mine)} questions:", ", ".join(f"{s}/{c}={n}" for (s, c), n in sorted(counts.items())))
+        print("  Evidence structure:", ", ".join(f"{s}={shapes[s]}" for s in fintrac.STRUCTURES))
+        if path != QUESTIONS:
+            problems += [
+                f"{qid}: ids in {path.name} start with {HARD_PREFIX}" for qid in ids if not qid.startswith(HARD_PREFIX)
+            ]
+        problems += fintrac.audit_answers(path, snapshot, annotations=fintrac.annotations_in(annotations, path))
     known = {p.slug for p in snapshot.publications}
     unknown = sorted({d for q in questions for d in q.documents} - known)
     if unknown:
         print(f"Questions cite publications no longer in the index: {', '.join(unknown)}", file=sys.stderr)
         return 1
-    counts = Counter((q.split, q.category) for q in questions)
-    print("Questions resolved:", ", ".join(f"{s}/{c}={n}" for (s, c), n in sorted(counts.items())))
-    shapes = Counter(q.structure for q in questions)
-    print("Evidence structure:", ", ".join(f"{s}={shapes[s]}" for s in fintrac.STRUCTURES))
     multi = [
         q.question_id
         for q in questions
@@ -148,11 +168,13 @@ def _check_questions(snapshot: fintrac.Snapshot) -> int:
     if multi:
         print(f"Multi-publication questions resolving to one passage: {', '.join(multi)}", file=sys.stderr)
         return 1
-    problems = fintrac.audit_answers(QUESTIONS, snapshot, annotations=annotations)
+    problems += fintrac.split_problems(questions, fintrac.test_publications(QUESTIONS))
     if problems:
-        print("Answer audit failed:\n  " + "\n  ".join(problems), file=sys.stderr)
+        print("Question checks failed:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
-    print("Answer audit passed: every span and item answer is backed by its evidence.")
+    print(
+        "Question checks passed: splits follow the held-out rule; every span and item answer is backed by its evidence."
+    )
     return 0
 
 

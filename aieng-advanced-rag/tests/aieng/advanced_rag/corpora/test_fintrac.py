@@ -985,3 +985,69 @@ def test_audit_uses_overlay_aliases(tmp_path):
     assert fintrac.audit_answers(path, snap) == ["i: item 'Pome' not in its evidence"]
     notes = _overlay(tmp_path, {"i": {"item_aliases": {"Pome": ["Pomme"]}}})
     assert fintrac.audit_answers(path, snap, annotations=notes) == []
+
+
+# C10: several question files, one split rule.
+
+
+def _qfile(tmp_path, name, rows, split=None):
+    path = tmp_path / name
+    payload = {"version": "t", "questions": rows}
+    if split is not None:
+        payload["split"] = {"test_publications": split}
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def test_question_files_load_together_with_unique_ids(tmp_path):
+    snap = _snapshot(tmp_path)
+    a = _qfile(
+        tmp_path,
+        "a.json",
+        [
+            _row(
+                "fintrac::a-1", "span", ["Example Credit Union"], "Project Pomme is led"
+            )
+        ],
+    )
+    b = _qfile(
+        tmp_path,
+        "b.json",
+        [
+            _row(
+                "fintrac::h-01",
+                "span",
+                ["Example Credit Union"],
+                "Project Pomme is led",
+            )
+        ],
+    )
+    notes = _overlay(tmp_path, {"fintrac::h-01": {"binary": True}})
+    loaded = fintrac.load_question_files([a, b], snap, annotations=notes)
+    assert [q.question_id for q in loaded] == ["fintrac::a-1", "fintrac::h-01"]
+    assert loaded[1].annotation == {"binary": True} and loaded[0].annotation == {}
+    dup = _qfile(
+        tmp_path,
+        "c.json",
+        [_row("fintrac::a-1", "span", ["x"], "Project Pomme is led")],
+    )
+    with pytest.raises(ValueError, match="in both"):
+        fintrac.load_question_files([a, dup], snap)
+    with pytest.raises(ValueError, match="in no question file"):
+        fintrac.check_annotation_ids({"fintrac::zz": {}}, [a, b])
+
+
+def test_split_rule_and_split_problems(tmp_path):
+    assert fintrac.split_for({"t1"}, {"t1", "t2"}) == "test"
+    assert fintrac.split_for({"x"}, {"t1"}) == "train"
+    assert fintrac.split_for({"x", "t1"}, {"t1"}) == "cross-split"
+    snap = _snapshot(tmp_path)
+    rows = [
+        _row("fintrac::h-01", "span", ["Example Credit Union"], "Project Pomme is led")
+    ]  # split "test"
+    path = _qfile(tmp_path, "h.json", rows, split=["operation/demo"])
+    questions = fintrac.load_question_files([path], snap)
+    assert fintrac.test_publications(path) == ["operation/demo"]
+    assert fintrac.split_problems(questions, ["operation/demo"]) == []
+    problems = fintrac.split_problems(questions, ["bulletins/other"])
+    assert problems == ["fintrac::h-01: split 'test' but its evidence gives 'train'"]

@@ -1,0 +1,5 @@
+{
+ "version": "fintrac-hard-v1",
+ "note": "Our question set (decision 14): questions written to need multi-hop retrieval or synthesis. Same schema and checks as questions.json; ids are fintrac::h-NN; split follows the publication-held-out rule with the test publications recorded in questions.json. Anchors are short locator phrases; no article text is stored here.",
+ "questions": []
+}

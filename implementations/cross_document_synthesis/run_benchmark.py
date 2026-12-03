@@ -390,7 +390,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--live", action="store_true")
     parser.add_argument(
         "--corpus",
-        choices=("musique", "nq", "multihop-rag", "fintrac", "fintrac-train", "fintrac-test"),
+        choices=(
+            "musique",
+            "nq",
+            "multihop-rag",
+            "fintrac",
+            "fintrac-train",
+            "fintrac-test",
+            "fintrac-hard",
+            "fintrac-hard-train",
+            "fintrac-hard-test",
+        ),
         default="musique",
     )
     parser.add_argument(

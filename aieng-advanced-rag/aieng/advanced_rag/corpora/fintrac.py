@@ -1483,6 +1483,100 @@ def load_questions(
     return questions
 
 
+def question_ids(path: Path) -> list[str]:
+    """Return the question ids of a question file, in file order."""
+    return [
+        row["id"]
+        for row in json.loads(Path(path).read_text(encoding="utf-8"))["questions"]
+    ]
+
+
+def check_annotation_ids(annotations: Mapping[str, Any], paths: Sequence[Path]) -> None:
+    """Raise when the overlay names a question that none of ``paths`` holds."""
+    known = {qid for path in paths for qid in question_ids(path)}
+    unknown = sorted(set(annotations) - known)
+    if unknown:
+        raise ValueError(f"annotations name questions in no question file: {unknown}")
+
+
+def annotations_in(annotations: Mapping[str, Any], path: Path) -> dict[str, Any]:
+    """Return the overlay entries for the questions of one file."""
+    ids = set(question_ids(path))
+    return {qid: note for qid, note in annotations.items() if qid in ids}
+
+
+def load_question_files(
+    paths: Sequence[Path],
+    snapshot: Snapshot,
+    *,
+    split: str | None = None,
+    include_null: bool = True,
+    annotations: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[FintracQuestion]:
+    """Load several question files as one set (decision 14).
+
+    Ids must be unique across the files, and the overlay may name a question
+    in any of them; each file gets its own overlay entries.
+    """
+    seen: dict[str, Path] = {}
+    for path in paths:
+        for qid in question_ids(path):
+            if qid in seen:
+                raise ValueError(
+                    f"{qid} is in both {seen[qid].name} and {Path(path).name}"
+                )
+            seen[qid] = Path(path)
+    annotations = annotations or {}
+    check_annotation_ids(annotations, paths)
+    return [
+        q
+        for path in paths
+        for q in load_questions(
+            path,
+            snapshot,
+            split=split,
+            include_null=include_null,
+            annotations=annotations_in(annotations, path),
+        )
+    ]
+
+
+def split_for(publications: Iterable[str], test_publications: Iterable[str]) -> str:
+    """Return the split the publication-held-out rule gives a question.
+
+    ``test`` when every evidence publication is a test publication, ``train``
+    when none is, ``cross-split`` otherwise. Null questions (no evidence) are
+    assigned by hash and are not checked by this rule.
+    """
+    docs, test = set(publications), set(test_publications)
+    if docs <= test:
+        return "test"
+    return "train" if not docs & test else "cross-split"
+
+
+def test_publications(path: Path) -> list[str]:
+    """Return the held-out test publications recorded in a question file."""
+    held_out: list[str] = json.loads(Path(path).read_text(encoding="utf-8"))["split"][
+        "test_publications"
+    ]
+    return held_out
+
+
+def split_problems(
+    questions: Iterable[FintracQuestion], held_out: Iterable[str]
+) -> list[str]:
+    """Return a problem for each answerable question whose split breaks the rule."""
+    held = set(held_out)
+    problems = []
+    for q in questions:
+        docs = {slug for slug, _, _ in q.evidence_spans}
+        if docs and q.split != (want := split_for(docs, held)):
+            problems.append(
+                f"{q.question_id}: split {q.split!r} but its evidence gives {want!r}"
+            )
+    return problems
+
+
 def questions_sha256(path: Path) -> str:
     """Digest of the committed question file, recorded in run provenance."""
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()

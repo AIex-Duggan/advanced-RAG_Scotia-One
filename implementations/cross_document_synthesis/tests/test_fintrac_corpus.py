@@ -215,3 +215,13 @@ def test_truncation_report_counts_passages_over_the_window(caplog):
     assert report == {"token_limit": 3, "max_tokens": 5, "truncated_passages": 1}
     assert "1 of 3 passages exceed" in caplog.text
     assert truncation_report(object(), ["a"]) is None
+
+
+def test_hard_corpus_names_load_our_question_file():
+    from run_benchmark import build_parser  # noqa: PLC0415
+
+    assert corpora.fintrac_question_file("fintrac-hard-train") == "questions-hard.json"
+    assert corpora.fintrac_question_file("fintrac-test") == "questions.json"
+    assert set(corpora.FINTRAC_SPLITS) <= set(build_parser()._option_string_actions["--corpus"].choices)
+    for name in corpora.FINTRAC_QUESTION_FILES:
+        assert (corpora.FINTRAC_DIR / name).exists()

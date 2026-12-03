@@ -126,9 +126,24 @@ def load_corpus(name: str, cache: Path, *, ruling: Path | None = None, chunks: C
     )
 
 
-#: Corpus names for the FINTRAC question splits; "fintrac" selects both splits.
-FINTRAC_SPLITS = {"fintrac": None, "fintrac-train": "train", "fintrac-test": "test"}
+#: Corpus names for the FINTRAC question splits; a name without a split selects
+#: both splits and the cross-split questions.
+FINTRAC_SPLITS = {
+    "fintrac": None,
+    "fintrac-train": "train",
+    "fintrac-test": "test",
+    "fintrac-hard": None,
+    "fintrac-hard-train": "train",
+    "fintrac-hard-test": "test",
+}
 FINTRAC_DIR = Path(__file__).resolve().parents[1] / "fintrac"
+#: Question files (decision 14): Aaron's set, which we never edit, and ours.
+FINTRAC_QUESTION_FILES = ("questions.json", "questions-hard.json")
+
+
+def fintrac_question_file(name: str) -> str:
+    """Return the question file a FINTRAC corpus name loads."""
+    return "questions-hard.json" if name.startswith("fintrac-hard") else "questions.json"
 
 
 def load_fintrac(
@@ -162,18 +177,29 @@ def load_fintrac(
     snap = fintrac.read_snapshot(path, chunks or fintrac.DEFAULT_CHUNKS)
     manifest = json.loads(manifest_path.read_text())
     fintrac.check_against_manifest(snap, manifest, allow_drift=allow_drift)
-    questions_path = FINTRAC_DIR / "questions.json"
-    # Decision 14: our flags and aliases for questions.json, applied on load.
+    questions_path = FINTRAC_DIR / fintrac_question_file(name)
+    # Decision 14: our flags and aliases, applied on load. The overlay may name
+    # a question in either file, so its ids are checked against both.
     annotations_path = FINTRAC_DIR / "questions-annotations.json"
     annotations = fintrac.read_annotations(annotations_path)
+    fintrac.check_annotation_ids(
+        annotations, [FINTRAC_DIR / f for f in FINTRAC_QUESTION_FILES if (FINTRAC_DIR / f).exists()]
+    )
     split = FINTRAC_SPLITS[name]
-    records = fintrac.load_questions(questions_path, snap, split=split, include_null=False, annotations=annotations)
+    records = fintrac.load_questions(
+        questions_path,
+        snap,
+        split=split,
+        include_null=False,
+        annotations=fintrac.annotations_in(annotations, questions_path),
+    )
     return Corpus(
         name,
         tuple(snap.passages),
         tuple(_fintrac_question(q, snap) for q in records),
         {
             "revision": f"{manifest['extraction_version']}+{snap.chunks.key}@{manifest['fetched_at']}",
+            "questions_file": questions_path.name,
             "questions_sha256": fintrac.questions_sha256(questions_path),
             "annotations_sha256": (fintrac.questions_sha256(annotations_path) if annotations_path.exists() else None),
             # Layer 3: the chunk config and the exact passages it cut.
