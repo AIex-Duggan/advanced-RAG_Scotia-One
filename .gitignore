@@ -14,6 +14,9 @@ scotia_code/data_train_test_splits/train.json
 # Virtual environments
 .venv
 
+# graphs
+implementations/cross_document_synthesis/visualisations/*/
+
 # Lint & Test
 .mypy_cache/
 .pytest_cache/
