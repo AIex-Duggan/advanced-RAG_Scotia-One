@@ -10,18 +10,19 @@ import shutil
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from aieng.advanced_rag import spend
 from aieng.advanced_rag.cache import CacheKey, TieredResultCache
+from aieng.advanced_rag.evaluation import RunJudge
 from aieng.advanced_rag.metering import UsageMeter, current_question
 from aieng.advanced_rag.models import ModelSet, choose_models
 from aieng.advanced_rag.proxy import resolve_api_key, resolve_base_url
 from aieng.advanced_rag.spend import SpendLimitReached
-from run_benchmark import experiment_spec, open_report
+from run_benchmark import experiment_spec, judge_summary, open_report
 from synthesis_lab.corpora import Corpus, Question, load_corpus
 from synthesis_lab.evaluation import summarize
 from synthesis_lab.graph import GraphAnswerer, PendingGraphArtifact, resolve_index
@@ -294,8 +295,15 @@ async def score_queries(
     *,
     workers: int = 1,
     models: ModelSet | None = None,
+    judge: RunJudge | None = None,
 ) -> dict[str, Any]:
-    """Record every attempted question and preserve failures and spent usage."""
+    """Record every attempted question and preserve failures and spent usage.
+
+    With ``judge``, every answer is also graded for correctness, grounding and
+    abstention, as ``run_benchmark.py --judge`` does. The verdict is stored on
+    the record and averaged into ``judge_scores``. The caller puts the judge's
+    spec in the report's spec, so judged and unjudged records never mix.
+    """
     models = models or choose_models()
     answerer = GraphAnswerer(corpus.passages, rank, CachedProxyCompletion(DEFAULT_CACHE, models.generation.model))
     meter = UsageMeter()
@@ -338,6 +346,11 @@ async def score_queries(
                         "failure": {"type": type(error).__name__, "message": str(error)[:500]},
                         "stop_reason": "execution_failure",
                     }
+            # Outside meter.question, so the judge's calls are not counted as the
+            # method's cost. A failed run has no answer to judge.
+            if judge is not None and not row["failure"]:
+                verdict = await judge.ajudge(q.question_id, q.question, row["answer"], q.answers, row["generation_ids"])
+                row["judge"] = asdict(verdict) if verdict is not None else None
             row["usage"] = meter.per_question()[q.question_id].to_dict()
             row["elapsed_seconds"] = time.perf_counter() - begin
             report["records"].append(row)
@@ -350,6 +363,8 @@ async def score_queries(
     report["workers"] = workers
     report["execution_wall_seconds"] = saved_wall + time.perf_counter() - started
     report["scores"] = summarize(corpus.questions, report["records"])
+    if judge is not None:
+        report["judge_scores"] = judge_summary(report["records"])
     report["coverage_complete"] = True
     report["completed"] = True
     report["execution_success"] = not any(row["failure"] for row in report["records"])

@@ -40,7 +40,10 @@ From the repository root::
           --output 'Arm Store/ri2-cross-corpus/fintrac-test/lightrag.json'
 
 ``query --build-missing`` builds the index first when it is absent. Without
-``--live``, ``query`` prints the scores of a saved report.
+``--live``, ``query`` prints the scores of a saved report. ``query --judge`` also
+grades every answer with the judging model, as ``run_benchmark.py --judge`` does;
+give it its own output, such as ``.../lightrag_judged.json``, which
+``visualisations/run_metrics.py`` picks up.
 """
 
 from __future__ import annotations
@@ -60,10 +63,12 @@ from types import ModuleType
 from typing import Any
 
 from aieng.advanced_rag import spend
+from aieng.advanced_rag.evaluation import RunJudge
 from aieng.advanced_rag.models import ModelSet, choose_models
 from run_benchmark import experiment_spec, open_report
 from run_graph_comparison import ranker, score_queries
 from synthesis_lab.corpora import FINTRAC_SPLITS, Corpus, load_corpus
+from synthesis_lab.dense_baseline import passage_text
 from synthesis_lab.fintrac_graph import (
     GRAPH_METHODS,
     HANDOFF,
@@ -72,7 +77,7 @@ from synthesis_lab.fintrac_graph import (
     graph_arm,
 )
 from synthesis_lab.graph_release import hippo_mapping, light_mapping
-from synthesis_lab.runtime import MODEL, MODEL_REVISION, write_json
+from synthesis_lab.runtime import DEFAULT_CACHE, MODEL, MODEL_REVISION, CachedProxyCompletion, write_json
 
 
 LAB = Path(__file__).resolve().parent
@@ -305,6 +310,7 @@ async def query(
     workers: int = 4,
     models: ModelSet | None = None,
     index_model: str | None = None,
+    judge: bool = False,
 ) -> dict[str, Any]:
     """Answer every selected question from the graph ranking and save a report.
 
@@ -312,13 +318,28 @@ async def query(
     build model. The report's method is the arm name: ``<backend>`` for the original
     build model and ``<backend>@<model>`` for any other, so indexes built with
     different models report, pair and plot as separate arms.
+
+    With ``judge``, the judging model also grades every answer for correctness,
+    grounding in the passages the generator saw, and abstention, as
+    ``run_benchmark.py --judge`` does. The verdicts are stored on each record and
+    averaged into ``judge_scores``; a judged run needs its own ``output``.
     """
     models = models or choose_models()
     corpus = load_corpus(corpus_name, None)
     directory, metadata = load_index(corpus, backend, index_model)
+    # The judge reads the same title-plus-text the generator was given.
+    run_judge = (
+        RunJudge(
+            CachedProxyCompletion(DEFAULT_CACHE, models.judging.model),
+            {p.passage_id: passage_text(p) for p in corpus.passages},
+            model=models.judging.model,
+        )
+        if judge
+        else None
+    )
     graph_sources = sorted((LAB.parents[1] / "aieng-advanced-rag/aieng/advanced_rag/graphrag").rglob("*.py"))
     record = {k: v for k, v in metadata.items() if k not in {"passage_ids", "retriever_id_map"}}
-    spec = experiment_spec(corpus, backend, models=models) | {
+    spec = experiment_spec(corpus, backend, models=models, judge=run_judge) | {
         "retrieval_source_sha256": hashlib.sha256(b"".join(p.read_bytes() for p in graph_sources)).hexdigest(),
         "workers": workers,
         "implementation": metadata["settings"]["implementation"],
@@ -343,7 +364,9 @@ async def query(
         shutil.copytree(directory, query_directory)
         session = await ranker(query_directory, metadata, models=models)
         try:
-            return await score_queries(corpus, session.rank, report, output, workers=workers, models=models)
+            return await score_queries(
+                corpus, session.rank, report, output, workers=workers, models=models, judge=run_judge
+            )
         finally:
             await session.close()
 
@@ -373,6 +396,11 @@ def main() -> None:
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--workers", type=int, default=4)
     run.add_argument("--build-missing", action="store_true", help="Build the index first when it is absent")
+    run.add_argument(
+        "--judge",
+        action="store_true",
+        help="Also grade each answer with the judging model; needs its own --output path",
+    )
     args = parser.parse_args()
 
     if args.command == "build":
@@ -407,11 +435,13 @@ def main() -> None:
                     workers=args.workers,
                     models=models,
                     index_model=args.index_model,
+                    judge=args.judge,
                 )
             )
         finally:
             print(spend.report())
-    print(json.dumps({k: report.get(k) for k in ("completed", "coverage_complete", "scores")}, indent=2))
+    shown = ("completed", "coverage_complete", "scores", "judge_scores")
+    print(json.dumps({k: report[k] for k in shown if k in report}, indent=2))
 
 
 if __name__ == "__main__":
