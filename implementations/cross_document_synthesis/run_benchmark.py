@@ -107,6 +107,28 @@ def trace_labels(
     return tags, metadata
 
 
+#: Methods where a tool-using agent picks the evidence and the shared spine answers.
+AGENT_METHODS = ("grep-agent", "hybrid-agent")
+
+
+def agent_arm(method: str) -> Any:
+    """Return the tool arm of an agent method (D1b)."""
+    from synthesis_lab.grep_agent import GREP_AGENT_ARM, HYBRID_AGENT_ARM  # noqa: PLC0415
+
+    return GREP_AGENT_ARM if method == "grep-agent" else HYBRID_AGENT_ARM
+
+
+def planning_prompt(method: str) -> str:
+    """Return the prompt that decides retrieval for a method, for the spec digest."""
+    if method == "ircot":
+        return IRCOT_INSTRUCTION
+    if method in AGENT_METHODS:
+        from aieng.advanced_rag.agents.records import DEFAULT_INSTRUCTION  # noqa: PLC0415
+
+        return DEFAULT_INSTRUCTION
+    return DECOMPOSITION_TEMPLATE
+
+
 def experiment_spec(
     corpus: Corpus, method: str, *, response_cache: Path | None = None, models: ModelSet | None = None
 ) -> dict[str, Any]:
@@ -135,9 +157,7 @@ def experiment_spec(
         "temperature": 0,
         "thinking": False,
         "answer_prompt_sha256": hashlib.sha256(ANSWER_TEMPLATE.encode()).hexdigest(),
-        "planning_prompt_sha256": hashlib.sha256(
-            (IRCOT_INSTRUCTION if method == "ircot" else DECOMPOSITION_TEMPLATE).encode()
-        ).hexdigest(),
+        "planning_prompt_sha256": hashlib.sha256(planning_prompt(method).encode()).hexdigest(),
         "bounds": {
             "retrieval_depth": 20,
             "generation_passages": 5,
@@ -146,6 +166,7 @@ def experiment_spec(
             "ircot_model_calls": 10,
             "corrective_attempts": 2,
         },
+        **({"agent_arm": agent_arm(method).to_dict()} if method in AGENT_METHODS else {}),
         "corrective_thresholds": {"sufficient": 0.6, "insufficient": 0.0, "tuned_on_musique": False},
     }
 
@@ -243,6 +264,8 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
             )
 
         answerer: Any = IRCoTAnswerer(corpus.passages, docs, encode, complete, loop_factory)
+    elif method in AGENT_METHODS:
+        answerer = grep_agent_answerer(corpus, method, docs=docs, encode=encode, complete=complete, models=models)
     elif method == "decomposition":
         answerer = DecompositionAnswerer(corpus.passages, docs, encode, plan, complete)
     elif method in {"dense", "corrective", "graded-single-pass"}:
@@ -296,7 +319,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                         )
                         result = (
                             await implementation.aanswer(q.question_id, q.question)
-                            if method == "ircot"
+                            if method == "ircot" or method in AGENT_METHODS
                             else await asyncio.to_thread(implementation.answer, q.question_id, q.question)
                         )
                         trace = implementation.traces[q.question_id]
@@ -384,6 +407,37 @@ def select_shared_300(corpus: Corpus) -> Corpus:
     return replace(corpus, questions=selected)
 
 
+def grep_agent_answerer(corpus: Corpus, method: str, *, docs: Any, encode: Any, complete: Any, models: ModelSet) -> Any:
+    """Build the grep agent (D1b); the hybrid arm also gets dense search."""
+    import numpy as np  # noqa: PLC0415
+    from aieng.advanced_rag.agents.session_loop import arun_session  # noqa: PLC0415 - optional extra
+    from aieng.advanced_rag.retrieval.index import DenseIndex  # noqa: PLC0415
+    from synthesis_lab.grep_agent import GrepAgentAnswerer  # noqa: PLC0415
+
+    search = None
+    if method == "hybrid-agent":
+        index = DenseIndex([p.passage_id for p in corpus.passages], docs)
+
+        def search(query: str, k: int) -> list[tuple[str, float]]:
+            ids = index.search(np.asarray(encode([query]), dtype=np.float32), k=k)[0]
+            return [(pid, 1.0 / (rank + 1)) for rank, pid in enumerate(ids)]
+
+    return GrepAgentAnswerer(
+        corpus.passages,
+        complete,
+        arun_session,
+        model=models.extraction.model,
+        session_options={
+            "base_url": resolve_base_url(),
+            "api_key": resolve_api_key(),
+            "max_tokens": 768,
+            "enable_thinking": False,
+        },
+        arm=agent_arm(method),
+        search=search,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Return the command-line parser for :func:`main`."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -404,7 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="musique",
     )
     parser.add_argument(
-        "--method", choices=("dense", "decomposition", "ircot", "corrective", "graded-single-pass"), default="dense"
+        "--method",
+        choices=("dense", "decomposition", "ircot", "corrective", "graded-single-pass", "grep-agent", "hybrid-agent"),
+        default="dense",
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE.parent / "ri2-complete")
