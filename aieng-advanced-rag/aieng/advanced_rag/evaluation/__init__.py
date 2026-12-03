@@ -3,6 +3,8 @@
 ``metrics`` scores ranked chunk identifiers against judgments derived from a
 dataset, so it needs no model and no corpus. ``answers`` scores generated text,
 which cannot be done that way, so a model judges it against a reference.
+``RunJudge`` applies that judge to every answer in a run and returns each
+verdict as named scores for a ``RunTracer`` question.
 
 The two table headers are named apart because a report usually prints both:
 ``RETRIEVAL_TABLE_HEADER`` for retrievers and ``TABLE_HEADER`` for answers.
@@ -37,6 +39,7 @@ from .metrics import (
     score_null_detection,
     score_retrieval,
 )
+from .run_judge import JUDGE_SCORES, RunJudge
 
 
 ANSWER_TABLE_HEADER = TABLE_HEADER
@@ -44,6 +47,7 @@ ANSWER_TABLE_HEADER = TABLE_HEADER
 __all__ = [
     "ANSWER_TABLE_HEADER",
     "COVERAGE_TABLE_HEADER",
+    "JUDGE_SCORES",
     "RETRIEVAL_TABLE_HEADER",
     "TABLE_HEADER",
     "AnswerCase",
@@ -52,6 +56,7 @@ __all__ = [
     "CoverageReport",
     "NullReport",
     "RetrievalReport",
+    "RunJudge",
     "answer_with_budget",
     "budget_k",
     "hit_at_k",

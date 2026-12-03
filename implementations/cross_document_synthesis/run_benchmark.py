@@ -7,13 +7,14 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from aieng.advanced_rag import spend
 from aieng.advanced_rag.agents.tools import ToolFunction
+from aieng.advanced_rag.evaluation import JUDGE_SCORES, RunJudge
 from aieng.advanced_rag.metering import UsageMeter
 from aieng.advanced_rag.models import ModelSet, choose_models
 from aieng.advanced_rag.proxy import resolve_api_key, resolve_base_url
@@ -21,7 +22,7 @@ from aieng.advanced_rag.spend import SpendLimitReached
 from aieng.advanced_rag.tracing import RunTracer
 from synthesis_lab.corpora import Corpus, Question, load_corpus, load_rewrites
 from synthesis_lab.decomposition import DECOMPOSITION_TEMPLATE, DecompositionAnswerer
-from synthesis_lab.dense_baseline import ANSWER_TEMPLATE
+from synthesis_lab.dense_baseline import ANSWER_TEMPLATE, passage_text
 from synthesis_lab.evaluation import question_scores, summarize
 from synthesis_lab.ircot import IRCOT_INSTRUCTION, IRCoTAnswerer
 from synthesis_lab.methods import DenseAnswerer
@@ -52,7 +53,12 @@ TRACED_SCORES = (
 
 
 def experiment_spec(
-    corpus: Corpus, method: str, *, response_cache: Path | None = None, models: ModelSet | None = None
+    corpus: Corpus,
+    method: str,
+    *,
+    response_cache: Path | None = None,
+    models: ModelSet | None = None,
+    judge: RunJudge | None = None,
 ) -> dict[str, Any]:
     """Identify input text, executable methods, and shared prompts."""
     models = models or choose_models()
@@ -95,6 +101,10 @@ def experiment_spec(
 
     if response_cache is not None:
         spec["response_cache_namespace"] = cache_namespace(response_cache)
+    # Judged and unjudged records must not mix in one report, nor verdicts
+    # from two judges. Unjudged runs keep the spec they always had.
+    if judge is not None:
+        spec["judge"] = judge.spec()
     return spec
 
 
@@ -140,6 +150,7 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     response_cache: Path | None = None,
     models: ModelSet | None = None,
     tracer: RunTracer | None = None,
+    judge: bool = False,
 ) -> dict[str, Any]:
     """Execute or resume a matched run, retaining failures with zero credit.
 
@@ -147,11 +158,26 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     and carrying that question's scores, grouped into one session per run. Pass
     a ``tracer`` to set the session, or leave it None for a new one. All of it
     is skipped without Langfuse keys.
+
+    With ``judge``, the judging model also grades every answer for correctness,
+    grounding in the passages the generator saw, and abstention. The verdicts
+    are stored on each record and sent as ``judge_*`` scores.
     """
     if workers < 1:
         raise ValueError("workers must be positive")
     models = models or choose_models()
-    spec = experiment_spec(corpus, method, response_cache=response_cache, models=models)
+    completion_cache = response_cache if response_cache is not None else DEFAULT_CACHE
+    # The judge reads the same title-plus-text the generator was given.
+    run_judge = (
+        RunJudge(
+            CachedProxyCompletion(completion_cache, models.judging.model),
+            {p.passage_id: passage_text(p) for p in corpus.passages},
+            model=models.judging.model,
+        )
+        if judge
+        else None
+    )
+    spec = experiment_spec(corpus, method, response_cache=response_cache, models=models, judge=run_judge)
     report = open_report(output, spec)
     if report["completed"]:
         report["scores"] = summarize(corpus.questions, report["records"])
@@ -161,7 +187,6 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     report["embeddings"] = manifest
     report["workers"] = workers
     meter = UsageMeter()
-    completion_cache = response_cache if response_cache is not None else DEFAULT_CACHE
     complete = CachedProxyCompletion(completion_cache, models.generation.model)
     plan = (
         CachedProxyCompletion(completion_cache, models.extraction.model)
@@ -269,19 +294,33 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                             "failure": {"type": type(error).__name__, "message": str(error)[:500]},
                         }
                 failure = row.get("failure")
+                # Outside meter.question, so the judge's calls are not counted
+                # as the method's cost. Inside the trace, so they nest under it.
+                # A failed run has no answer to judge.
+                verdict = None
+                if run_judge is not None and not failure:
+                    verdict = await run_judge.ajudge(
+                        q.question_id, q.question, row["answer"], q.answers, row["generation_ids"]
+                    )
+                    row["judge"] = asdict(verdict) if verdict is not None else None
                 traced.record(
                     {
                         "answer": row["answer"],
                         "abstained": row["abstained"],
                         "stop_reason": row["stop_reason"],
                         "citation_ids": row["citation_ids"],
+                        **({"judge_reason": verdict.reason} if verdict is not None else {}),
                     },
                     error=failure["message"] if failure else None,
                 )
                 # The same per-question scores that summarize() averages into
-                # the report. They are sent when the trace closes.
+                # the report, plus the judge's verdict when there is one. They
+                # are sent when the trace closes.
                 scores = question_scores(q, row)
-                traced.score({name: scores[name] for name in TRACED_SCORES}, comment=row["stop_reason"])
+                traced.score(
+                    {name: scores[name] for name in TRACED_SCORES} | RunJudge.scores(verdict),
+                    comment=row["stop_reason"],
+                )
             row["usage"] = meter.per_question()[q.question_id].to_dict()
             row["elapsed_seconds"] = time.perf_counter() - begin
             report["records"].append(row)
@@ -297,12 +336,30 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
     order = {q.question_id: i for i, q in enumerate(corpus.questions)}
     report["records"].sort(key=lambda row: order[row["question_id"]])
     report["scores"] = summarize(corpus.questions, report["records"])
+    if run_judge is not None:
+        report["judge_scores"] = judge_summary(report["records"])
     report["coverage_complete"] = len(report["records"]) == len(corpus.questions)
     report["completed"] = report["coverage_complete"]
     report["execution_success"] = not any(row["failure"] for row in report["records"])
     report["execution_wall_seconds"] = report.get("execution_wall_seconds", 0) + time.perf_counter() - started
     write_json(output, report)
     return report
+
+
+def judge_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Average the judge's verdicts over every question in the run.
+
+    Failed runs and unreadable verdicts stay in the denominator with no credit,
+    as ``summarize`` treats failures, and are counted in ``unjudged``.
+    """
+    verdicts = [row.get("judge") for row in records]
+    judged = [v for v in verdicts if v]
+    total = len(records) or 1
+    return {
+        **{name: sum(bool(v[name.removeprefix("judge_")]) for v in judged) / total for name in JUDGE_SCORES},
+        "judged": len(judged),
+        "unjudged": len(records) - len(judged),
+    }
 
 
 def select_shared_300(corpus: Corpus) -> Corpus:
@@ -351,6 +408,11 @@ def main() -> None:
     )
     parser.add_argument("--rewrites", type=Path)
     parser.add_argument("--article-ruling", type=Path)
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Also grade each answer with the judging model; needs its own --output path",
+    )
     args = parser.parse_args()
     if args.per_category < 0 or args.workers < 1:
         parser.error("selection must be non-negative and workers positive")
@@ -387,11 +449,13 @@ def main() -> None:
                     workers=args.workers,
                     response_cache=args.response_cache_dir,
                     models=models,
+                    judge=args.judge,
                 )
             )
         finally:
             print(spend.report())
-    print(json.dumps({k: report.get(k) for k in ("completed", "coverage_complete", "scores")}, indent=2))
+    shown = ("completed", "coverage_complete", "scores", "judge_scores")
+    print(json.dumps({k: report[k] for k in shown if k in report}, indent=2))
 
 
 if __name__ == "__main__":
