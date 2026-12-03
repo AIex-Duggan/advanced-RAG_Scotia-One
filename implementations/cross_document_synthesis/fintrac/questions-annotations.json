@@ -12,6 +12,28 @@
     ]
    },
    "note": "answers accept 'CAFC and CRA'; the items did not"
+  },
+  "fintrac::x-13": {
+   "needs_all_evidence": false,
+   "note": "V-C3: answerable from bulletins/imve alone (same answer as imve-01); the taf hop is not needed"
+  },
+  "fintrac::x-14": {
+   "needs_all_evidence": false,
+   "note": "V-C3: 'labour trafficking' appears in both oai-hts-2021 and sport, so either publication answers it"
+  },
+  "fintrac::x-20": {
+   "needs_all_evidence": false,
+   "note": "V-C3: both items (fraud, Canadian Anti-Fraud Centre) appear in atm-ga, the hop-1 publication"
+  },
+  "fintrac::x-27": {
+   "needs_all_evidence": false,
+   "note": "V-C3: two independent lookups joined by 'and', not a bridge"
+  },
+  "fintrac::x-02": {
+   "note": "V-C3: the question names the hop-2 publication ('Project Athena operational alert'), so it can be retrieved directly"
+  },
+  "fintrac::x-25": {
+   "note": "V-C3: the question names the hop-2 publication ('romance fraud alert') and the Canadian Anti-Fraud Centre, so hop 1 is not needed"
   }
  }
 }
