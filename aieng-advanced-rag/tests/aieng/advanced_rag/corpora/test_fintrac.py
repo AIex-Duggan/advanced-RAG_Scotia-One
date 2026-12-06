@@ -718,6 +718,41 @@ def test_item_recall_accepts_aliases_and_falls_back_to_answers():
         fintrac.item_recall("anything", [])
 
 
+@pytest.mark.parametrize(
+    ("answer", "name"),
+    [
+        ("cash deposits and wire transfers", "e-transfer"),  # wir|e-transfer|s
+        ("deposits of $1,000 to $10,000", "100"),
+        ("a strategic plan", "GIC"),
+        ("massive purchases", "mass"),
+        ("identity theft", "EFT"),
+        ("filed in 2024", "24"),
+        ("holding companies", "holding compan"),  # a name is whole words
+    ],
+)
+def test_item_names_do_not_match_inside_other_words(answer, name):
+    assert fintrac.item_recall(answer, [name]) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("answer", "name"),
+    [
+        ("include #ProjectLEGION", "LEGION"),  # a word starts at a case change
+        ("#SGA2024", "SGA2024"),
+        ("money mules", "money mule"),  # plural endings
+        ("e-transfers to strangers", "e-transfer"),
+        ("ATMs near hotels", "ATM"),
+        ("whitelabel ATMs", "white-label"),  # spacing and hyphens still ignored
+        ("$100–$999", "100-999"),
+        ("CAN$10,000 or more", "10,000"),
+        ("Türkiye and the UAE", "Türkiye"),
+    ],
+)
+def test_item_names_match_whole_words_with_any_spacing(answer, name):
+    assert fintrac.item_recall(answer, [name]) == 1.0
+    assert fintrac.item_precision(answer, [name]) > 0.0
+
+
 def _audit_file(tmp_path, rows):
     path = tmp_path / "audit.json"
     path.write_text(json.dumps({"version": "t", "questions": rows}))

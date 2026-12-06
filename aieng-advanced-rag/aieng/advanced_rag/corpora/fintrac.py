@@ -281,17 +281,26 @@ class Snapshot:
 # ---------------------------------------------------------------------------
 
 
+def fold(text: str) -> str:
+    """Return :func:`normalize` without the lower-casing.
+
+    Item matching needs the original case to see where a word starts inside a
+    run of letters ("ProjectLEGION").
+    """
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub("[‘’‛′]", "'", text)
+    text = re.sub("[“”]", '"', text)
+    text = re.sub("[‐-―−]", "-", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def normalize(text: str) -> str:
     """Return text in the form anchors are matched against.
 
     NFKC, typographic quotes and dashes folded to ASCII, whitespace collapsed,
     lower case. Applied to both sides of every anchor comparison.
     """
-    text = unicodedata.normalize("NFKC", text)
-    text = re.sub("[‘’‛′]", "'", text)
-    text = re.sub("[“”]", '"', text)
-    text = re.sub("[‐-―−]", "-", text)
-    return re.sub(r"\s+", " ", text).strip().lower()
+    return fold(text).lower()
 
 
 def _clean(text: str) -> str:
@@ -1607,6 +1616,77 @@ def aliases(item: Item) -> tuple[str, ...]:
     return (item,) if isinstance(item, str) else tuple(item)
 
 
+#: Endings a name may carry and still count as named: "money mules" names
+#: "money mule", "ATMs" names "ATM".
+_PLURALS = ("", "s", "es")
+
+
+@dataclass(frozen=True)
+class _Letters:
+    """A text's letters and digits, lower-cased, with where each word starts.
+
+    ``squashed`` is what :func:`squash` returns; ``where[i]`` is the index in
+    the folded text of ``squashed[i]``; ``starts`` holds every position in
+    ``squashed`` where a word begins, plus its length. A word begins after any
+    other character (space, punctuation, ``#``), where lower case turns upper
+    ("Project|LEGION") and where letters turn into digits or back
+    ("SGA|2024").
+    """
+
+    text: str
+    squashed: str
+    where: tuple[int, ...]
+    starts: frozenset[int]
+
+    @classmethod
+    def of(cls, text: str) -> _Letters:
+        """Read the letters and word starts of ``text``."""
+        text = fold(text)
+        chars: list[str] = []
+        where: list[int] = []
+        starts: set[int] = set()
+        for i, c in enumerate(text):
+            if not (c.isascii() and c.isalnum()):
+                continue
+            if not where or where[-1] != i - 1:
+                starts.add(len(chars))
+            else:
+                p = text[i - 1]
+                if (p.islower() and c.isupper()) or p.isalpha() != c.isalpha():
+                    starts.add(len(chars))
+            chars.append(c.lower())
+            where.append(i)
+        starts.add(len(chars))
+        return cls(text, "".join(chars), tuple(where), frozenset(starts))
+
+    def find(self, name: str) -> list[tuple[int, int]]:
+        """Return each ``(start, end)`` in ``squashed`` where ``name`` is whole words.
+
+        ``name`` is already squashed. A match must start where a word starts
+        and end where one ends, optionally after a plural ending, so "100"
+        does not match inside "1000" nor "gic" inside "strategic", while
+        "e-transfer" no longer matches across "wire transfers".
+        """
+        found = []
+        at = self.squashed.find(name) if name else -1
+        while at != -1:
+            if at in self.starts:
+                end = at + len(name)
+                for ending in _PLURALS:
+                    if (
+                        self.squashed.startswith(ending, end)
+                        and end + len(ending) in self.starts
+                    ):
+                        found.append((at, end + len(ending)))
+                        break
+            at = self.squashed.find(name, at + 1)
+        return found
+
+    def names(self, name: str) -> bool:
+        """Return True when the text names ``name`` (any spacing, case, punctuation)."""
+        return bool(self.find(squash(name)))
+
+
 def item_recall(
     answer: str, items: Sequence[Item], answers: Sequence[str] = ()
 ) -> float:
@@ -1615,9 +1695,11 @@ def item_recall(
     Each item is a string or a list of aliases ("Canada Revenue Agency",
     "CRA"); naming any alias counts. Matching ignores case, punctuation,
     spacing and ``#``/``*`` prefixes, so "#ProjectLEGION" names the item
-    "LEGION". A question without items is scored on its ``answers``, taken as
-    one item whose aliases are the accepted answers (decision 10), so a wrong
-    answer scores 0 rather than 1.
+    "LEGION", but a name must cover whole words (a plural ending allowed):
+    "e-transfer" is not named by "wire transfers", nor "100" by "1,000"
+    (:class:`_Letters`). A question without items is scored on its
+    ``answers``, taken as one item whose aliases are the accepted answers
+    (decision 10), so a wrong answer scores 0 rather than 1.
 
     Raises
     ------
@@ -1629,10 +1711,10 @@ def item_recall(
     )
     if not required:
         raise ValueError("item recall needs items or accepted answers")
-    text = squash(answer)
-    return sum(
-        any(name and name in text for name in map(squash, names)) for names in required
-    ) / len(required)
+    text = _Letters.of(answer)
+    return sum(any(text.names(name) for name in names) for names in required) / len(
+        required
+    )
 
 
 #: An unmatched answer segment this short (in words) is counted as a claimed
@@ -1685,13 +1767,14 @@ def _protect_items(text: str, required: Sequence[Sequence[str]]) -> str:
 
     The marker is ``\x00<k>\x01`` for item ``k``, so a split never breaks an
     item name and the item it stands for can be read back. Items are found
-    exactly as :func:`item_recall` finds them, on the :func:`squash`ed text,
-    and each match is mapped back to its stretch of ``text``; longer names are
-    placed first and matches never overlap.
+    exactly as :func:`item_recall` finds them (:class:`_Letters`), and each
+    match is mapped back to its stretch of the folded ``text``; longer names
+    are placed first and matches never overlap. ``text`` keeps its case so
+    word starts inside "ProjectLEGION" are seen.
     """
-    where = [i for i, c in enumerate(text) if c.isascii() and c.isalnum()]
-    squashed = "".join(text[i] for i in where)
-    taken = [False] * len(squashed)
+    letters = _Letters.of(text)
+    text, where = letters.text, letters.where
+    taken = [False] * len(letters.squashed)
     regions = []
     owner: dict[str, int] = {}
     for k, group in enumerate(required):
@@ -1699,12 +1782,10 @@ def _protect_items(text: str, required: Sequence[Sequence[str]]) -> str:
             if name:
                 owner.setdefault(name, k)
     for name in sorted(owner, key=len, reverse=True):
-        at = squashed.find(name)
-        while at != -1:
-            if not any(taken[at : at + len(name)]):
-                taken[at : at + len(name)] = [True] * len(name)
-                regions.append((where[at], where[at + len(name) - 1] + 1, owner[name]))
-            at = squashed.find(name, at + 1)
+        for at, end in letters.find(name):
+            if not any(taken[at:end]):
+                taken[at:end] = [True] * (end - at)
+                regions.append((where[at], where[end - 1] + 1, owner[name]))
     for start, end, k in sorted(regions, reverse=True):
         text = f"{text[:start]} \x00{k}\x01 {text[end:]}"
     return text
@@ -1735,7 +1816,7 @@ def item_precision(
     )
     if not required:
         raise ValueError("item precision needs items or accepted answers")
-    text = _protect_items(normalize(answer), required)
+    text = _protect_items(fold(answer), required).lower()
     reference = {
         w
         for t in (*answers, *(n for group in required for n in group))
@@ -1809,9 +1890,9 @@ def audit_answers(
                 )
         elif q.answer_check in ("items", "title"):
             pool = doc_titles if q.answer_check == "title" else [*texts, *doc_titles]
-            squashed = [squash(t) for t in pool]
+            letters = [_Letters.of(t) for t in pool]
             for item in q.items:
-                if not any(squash(name) in t for name in item for t in squashed):
+                if not any(t.names(name) for name in item for t in letters):
                     problems.append(
                         f"{q.question_id}: item {item[0]!r} not in its evidence"
                     )

@@ -77,7 +77,10 @@ aliases are the accepted answers, so a wrong answer scores 0.
 | `item_complete` | 1 when every required item is named |
 
 Matching ignores case, punctuation, spacing and `#`/`*` prefixes, so
-"#ProjectLEGION" names `LEGION`. Precision splits the answer on commas,
+"#ProjectLEGION" names `LEGION`, but a name must cover whole words (a
+plural -s or -es allowed): "wire transfers" does not name `e-transfer`, and
+"1,000" does not name `100`. Write an alias for each other form a name takes
+("holding company", "holding companies"). Precision splits the answer on commas,
 semicolons, slashes, line breaks, "and" and "or" after protecting item names;
 each distinct item named is one correct claim, and a short segment that brings
 in a word absent from the answers and items is a wrong claim. That split is a
