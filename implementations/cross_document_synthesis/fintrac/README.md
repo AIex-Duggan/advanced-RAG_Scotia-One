@@ -59,6 +59,9 @@ publications, grouped by topic so related publications stay together:
 
 A question is `test` if all its evidence comes from those publications, `train`
 if none does, and `cross-split` otherwise. Null questions are split by hash.
+In our AML set a null follows the same rule over its `near_documents`, so a
+near-miss of a test publication is a test question; a null with none is `test`
+when the sha256 of its id is 0 mod 3. The build checks both rules.
 A method tuned on train has therefore never seen a test publication's
 evidence. The partition is recorded in `questions.json` under `split`.
 
@@ -128,6 +131,20 @@ although the evidence is complete. Coverage counts it once.
 
 `paired_comparison` bootstraps item recall, item precision, item F1 and both
 generation coverage metrics alongside the original four.
+
+### Null questions: abstention
+
+A null question is scored by abstention alone: `correct_abstention` is 1 when
+the method abstained without an execution failure. Nulls have their own
+`null` group in a report, and `overall` keeps the answerable questions only, so
+its answer and retrieval metrics mean the same with or without nulls. When a
+run has both, `overall.abstention` gives the two rates that are always read
+together: `null_abstention_rate` on nulls and `false_abstention_rate`, the
+share of answerable questions the method abstained on. Failures count in
+neither. `paired_comparison` adds `null_correct_abstention` and
+`false_abstention` differences after the answer metrics. An answer that names
+the missing fact as absent in its own words, instead of abstaining, scores as
+not abstaining.
 
 ## Answers and the audit
 
@@ -230,9 +247,11 @@ python implementations/cross_document_synthesis/run_benchmark.py --live \
 ```
 
 `fintrac-train` (80 answerable), `fintrac-test` (60) and `fintrac` (both,
-plus cross-split) are corpus names. Null questions are excluded from benchmark
-runs because supporting-passage recall is undefined for them; load them with
-`fintrac.load_questions(..., include_null=True)` for abstention studies.
+plus cross-split) are corpus names. `fintrac-aml-train`, `fintrac-aml-test` and
+`fintrac-aml` load our AML set the same way, null questions included. The
+original set's corpus names (commit `aeb1fd3`, GitHub user `ajwhiteway`)
+still exclude its six nulls, so earlier runs replay unchanged; load them with
+`fintrac.load_questions(..., include_null=True)`.
 
 ## Not covered
 

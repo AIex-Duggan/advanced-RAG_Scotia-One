@@ -31,6 +31,7 @@ made from, without network access. Use it after changing the extraction code::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter
@@ -131,6 +132,38 @@ def main() -> int:
     return _check_questions(snapshot)
 
 
+def known_publications(snapshot: fintrac.Snapshot) -> set[str]:
+    """Return the publication slugs of a snapshot."""
+    return {p.slug for p in snapshot.publications}
+
+
+def null_split_problems(path: Path, test_publications: list[str], known: set[str]) -> list[str]:
+    """Check the split of our null questions (C6).
+
+    A null has no evidence, so its split follows ``near_documents``, the
+    publications it resembles, under the held-out rule; a null with none is
+    split by hash: test when the sha256 of its id is 0 mod 3.
+    """
+    problems = []
+    for row in json.loads(path.read_text(encoding="utf-8"))["questions"]:
+        if row["answers"]:
+            continue
+        near = row.get("near_documents")
+        if near is None:
+            problems.append(f"{row['id']}: a null in {path.name} records near_documents (may be empty)")
+            continue
+        if unknown := sorted(set(near) - known):
+            problems.append(f"{row['id']}: near_documents not in the index: {', '.join(unknown)}")
+            continue
+        if near:
+            want = fintrac.split_for(near, test_publications)
+        else:
+            want = "test" if int(hashlib.sha256(row["id"].encode()).hexdigest(), 16) % 3 == 0 else "train"
+        if row["split"] != want:
+            problems.append(f"{row['id']}: split {row['split']!r} but the null split rule gives {want!r}")
+    return problems
+
+
 def _check_questions(snapshot: fintrac.Snapshot) -> int:
     """Resolve every question file, then check publications, splits, gold and answers.
 
@@ -156,8 +189,9 @@ def _check_questions(snapshot: fintrac.Snapshot) -> int:
             problems += [
                 f"{qid}: ids in {path.name} start with {AML_PREFIX}" for qid in ids if not qid.startswith(AML_PREFIX)
             ]
+            problems += null_split_problems(path, fintrac.test_publications(QUESTIONS), known_publications(snapshot))
         problems += fintrac.audit_answers(path, snapshot, annotations=fintrac.annotations_in(annotations, path))
-    known = {p.slug for p in snapshot.publications}
+    known = known_publications(snapshot)
     unknown = sorted({d for q in questions for d in q.documents} - known)
     if unknown:
         print(f"Questions cite publications no longer in the index: {', '.join(unknown)}", file=sys.stderr)

@@ -54,13 +54,15 @@ TRACED_SCORES = (
 )
 
 #: Scores sent too when the corpus provides them (FINTRAC): the primary answer
-#: metric and its companions (decision 10) and evidence-span coverage (decision 8).
+#: metric and its companions (decision 10), evidence-span coverage (decision 8),
+#: and for a null question, whether it abstained without failing.
 OPTIONAL_TRACED_SCORES = (
     "item_recall",
     "item_precision",
     "item_f1",
     "generation_span_coverage",
     "generation_all_spans_covered",
+    "correct_abstention",
 )
 
 
@@ -401,7 +403,8 @@ async def run(  # noqa: PLR0915 - metered execution and checkpoint lifecycle
                 # The same per-question scores that summarize() averages into
                 # the report. They are sent when the trace closes.
                 scores = question_scores(q, row)
-                sent = [*TRACED_SCORES, *(name for name in OPTIONAL_TRACED_SCORES if name in scores)]
+                # A null question has only its abstention scores.
+                sent = [name for name in (*TRACED_SCORES, *OPTIONAL_TRACED_SCORES) if name in scores]
                 traced.score({name: scores[name] for name in sent}, comment=row["stop_reason"])
             row["usage"] = meter.per_question()[q.question_id].to_dict()
             row["elapsed_seconds"] = time.perf_counter() - begin

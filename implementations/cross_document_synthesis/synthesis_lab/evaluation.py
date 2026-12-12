@@ -40,12 +40,30 @@ def span_coverage(question: Question, passage_ids: Iterable[str]) -> tuple[float
 ITEM_KEYS = ("item_recall", "item_precision", "item_f1", "item_complete")
 
 
+def chose_to_abstain(row: Mapping[str, Any]) -> bool:
+    """Return True when the method abstained; an execution failure is not a choice."""
+    return bool(row.get("abstained", True)) and not row.get("failure")
+
+
+#: Scores of a null question (no answer in the corpus): abstention only.
+NULL_KEYS = ("abstained", "failure", "correct_abstention")
+
+
 def question_scores(question: Question, row: Mapping[str, Any]) -> dict[str, float]:
     """Failures remain in the denominator with zero answer/evidence credit.
 
     A committed record carries ``exact_match`` and ``token_f1`` in place of the
     answer text; those stored scores are used when the record has no answer.
+    A null question has no answer or gold evidence and is scored by abstention
+    alone (decision 8): ``correct_abstention`` is 1 when the method abstained
+    without an execution failure.
     """
+    if not question.answers:
+        return {
+            "abstained": float(row.get("abstained", True)),
+            "failure": float(bool(row.get("failure"))),
+            "correct_abstention": float(chose_to_abstain(row)),
+        }
     if "answer" in row or "token_f1" not in row:
         prediction = "" if row.get("abstained", True) or row.get("failure") else row["answer"]
         answer_em, answer_f1 = float(exact_match(prediction, question.answers)), token_f1(prediction, question.answers)
@@ -96,10 +114,19 @@ def summarize(questions: Sequence[Question], records: Sequence[dict[str, Any]]) 
     by_id = {r["question_id"]: r for r in records}
     if not questions or len(by_id) != len(records) or set(by_id) != {q.question_id for q in questions}:
         raise ValueError("scores require exactly one record per selected question")
-    groups = {"overall": list(questions)}
-    groups.update({c: [q for q in questions if q.category == c] for c in sorted({q.category for q in questions})})
-    if {q.wording for q in questions} != {"original"}:
-        groups.update({w: [q for q in questions if q.wording == w] for w in sorted({q.wording for q in questions})})
+    # Null questions are scored by abstention only, so "overall" and the
+    # wording groups hold the answerable questions and nulls get their own
+    # category group; a category may not mix the two.
+    answerable = [q for q in questions if q.answers]
+    nulls = [q for q in questions if not q.answers]
+    groups = {"overall": answerable} if answerable else {}
+    for c in sorted({q.category for q in questions}):
+        selected = [q for q in questions if q.category == c]
+        if len({bool(q.answers) for q in selected}) > 1:
+            raise ValueError(f"category {c!r} mixes null and answerable questions")
+        groups[c] = selected
+    if {q.wording for q in answerable} - {"original"}:
+        groups.update({w: [q for q in answerable if q.wording == w] for w in sorted({q.wording for q in answerable})})
     # Decision 13: report by evidence structure as well as by category.
     structures = sorted({q.structure for q in questions if q.structure})
     groups.update({f"structure:{s}": [q for q in questions if q.structure == s] for s in structures})
@@ -126,6 +153,15 @@ def summarize(questions: Sequence[Question], records: Sequence[dict[str, Any]]) 
             "stop_reasons": dict(Counter(by_id[q.question_id].get("stop_reason", "unknown") for q in selected)),
             "summed_question_wall_seconds": sum(by_id[q.question_id].get("elapsed_seconds", 0) for q in selected),
         }
+    if nulls and answerable:
+        # Decision 8: the abstention rate on nulls is read beside the rate of
+        # abstaining on answerable questions; failures count in neither.
+        report["overall"]["abstention"] = {
+            "null_questions": len(nulls),
+            "null_abstention_rate": mean(chose_to_abstain(by_id[q.question_id]) for q in nulls),
+            "answerable_questions": len(answerable),
+            "false_abstention_rate": mean(chose_to_abstain(by_id[q.question_id]) for q in answerable),
+        }
     return report
 
 
@@ -142,32 +178,49 @@ def paired_comparison(
     if samples < 1:
         raise ValueError("bootstrap samples must be positive")
     a, b = ({r["question_id"]: r for r in rows} for rows in (arm, control))
-    clusters: dict[str, list[Question]] = {}
-    for q in questions:
-        clusters.setdefault(q.original_id or q.question_id, []).append(q)
-    if len({len(group) for group in clusters.values()}) != 1:
-        raise ValueError("paired clusters must have the same number of wording variants")
+    answerable = [q for q in questions if q.answers]
+    nulls = [q for q in questions if not q.answers]
+    if not answerable:
+        raise ValueError("a paired comparison needs answerable questions")
+
+    def clustered(selected: Sequence[Question]) -> list[list[Question]]:
+        clusters: dict[str, list[Question]] = {}
+        for q in selected:
+            clusters.setdefault(q.original_id or q.question_id, []).append(q)
+        if len({len(group) for group in clusters.values()}) != 1:
+            raise ValueError("paired clusters must have the same number of wording variants")
+        return list(clusters.values())
+
+    groups = clustered(answerable)
     rng = np.random.default_rng(20261020)
     result: dict[str, Any] = {
         "questions": len(questions),
-        "original_ids": len(clusters),
+        "original_ids": len(groups),
         "samples": samples,
         "interval": "paired cluster percentile 95%",
         "differences": {},
     }
+
+    def score(key: str) -> Any:
+        return lambda q, row: question_scores(q, row)[key]
+
     keys = ["exact_match", "token_f1", "recall_at_5", "generation_all_supports"]
-    if all(q.scored_by_items for q in questions):
+    if all(q.scored_by_items for q in answerable):
         keys = [*ITEM_KEYS[:3], *keys]
-    if all(q.evidence_spans for q in questions):
+    if all(q.evidence_spans for q in answerable):
         keys += ["generation_span_coverage", "generation_all_spans_covered"]
-    for key in keys:
+    measures: list[tuple[str, list[list[Question]], Any]] = [(key, groups, score(key)) for key in keys]
+    if nulls:
+        # Decision 8: abstaining on nulls is read beside abstaining on
+        # answerable questions; these come after the answer keys so the answer
+        # intervals draw the same samples as a run without nulls.
+        measures += [
+            ("null_correct_abstention", clustered(nulls), score("correct_abstention")),
+            ("false_abstention", groups, lambda q, row: float(chose_to_abstain(row))),
+        ]
+    for key, clusters, value in measures:
         differences = np.asarray(
-            [
-                mean(
-                    question_scores(q, a[q.question_id])[key] - question_scores(q, b[q.question_id])[key] for q in group
-                )
-                for group in clusters.values()
-            ]
+            [mean(value(q, a[q.question_id]) - value(q, b[q.question_id]) for q in group) for group in clusters]
         )
         draws = np.concatenate(
             [

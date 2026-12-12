@@ -162,9 +162,12 @@ def load_fintrac(
     differ only in their passages, and ``corpus_sha256`` tells them apart.
 
     The snapshot holds article text and stays in the local corpus cache; build it
-    with ``build_fintrac_corpus.py``. Null questions are excluded here because
-    supporting-passage recall is undefined for them; load them directly with
-    ``fintrac.load_questions`` for abstention studies.
+    with ``build_fintrac_corpus.py``. Our AML set (``fintrac-aml*``) loads its
+    null questions, which are scored by abstention (decision 8). The original set
+    (commit aeb1fd3, GitHub user ajwhiteway; ``fintrac``, ``fintrac-train``,
+    ``fintrac-test``) still excludes its
+    nulls, so its earlier runs replay unchanged; load them directly with
+    ``fintrac.load_questions``.
     """
     from aieng.advanced_rag.corpora import fintrac  # noqa: PLC0415
 
@@ -192,7 +195,7 @@ def load_fintrac(
         questions_path,
         snap,
         split=split,
-        include_null=False,
+        include_null=name.startswith("fintrac-aml"),
         annotations=fintrac.annotations_in(annotations, questions_path),
     )
     return Corpus(

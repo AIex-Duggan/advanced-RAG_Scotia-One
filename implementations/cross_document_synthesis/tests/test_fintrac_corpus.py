@@ -137,6 +137,25 @@ def test_load_fintrac_excludes_nulls_and_records_provenance(tmp_path, monkeypatc
     )
 
 
+def test_our_aml_set_loads_its_nulls(tmp_path, monkeypatch):
+    # C6: our set's nulls reach the runner; the original set (commit aeb1fd3)
+    # keeps excluding them.
+    _fintrac_fixture(tmp_path, monkeypatch)
+    folder = corpora.FINTRAC_DIR
+    rows = json.loads((folder / "questions.json").read_text())["questions"]
+    for row in rows:
+        row["id"] = row["id"].replace("fintrac::", "fintrac::aml-")
+    (folder / "questions-aml.json").write_text(json.dumps({"version": "t", "questions": rows}))
+    loaded = corpora.load_fintrac("fintrac-aml-test", snapshot=tmp_path / "snapshot.json")
+    assert [q.question_id for q in loaded.questions] == ["fintrac::aml-a", "fintrac::aml-n"]
+    null = loaded.questions[1]
+    assert null.answers == () and null.supporting_ids == () and null.structure == "null"
+    assert null.category == "null" and null.passage_spans == ()
+    assert [
+        q.question_id for q in corpora.load_fintrac("fintrac-test", snapshot=tmp_path / "snapshot.json").questions
+    ] == ["fintrac::a"]
+
+
 def test_chunk_key_is_in_provenance_and_corpus_digest(tmp_path, monkeypatch):
     path = _fintrac_fixture(tmp_path, monkeypatch)
     default = corpora.load_fintrac("fintrac", snapshot=path)
@@ -225,3 +244,36 @@ def test_aml_corpus_names_load_our_question_file():
     assert set(corpora.FINTRAC_SPLITS) <= set(build_parser()._option_string_actions["--corpus"].choices)
     for name in corpora.FINTRAC_QUESTION_FILES:
         assert (corpora.FINTRAC_DIR / name).exists()
+
+
+def test_null_split_follows_near_documents_or_the_id_hash(tmp_path):
+    # C6: a null has no evidence, so its split follows the publications it
+    # resembles; with none it is split by the hash of its id.
+    from build_fintrac_corpus import null_split_problems  # noqa: PLC0415
+
+    def null(qid, split, near):
+        row = {"id": qid, "split": split, "answers": [], "evidence": []}
+        return row if near is None else row | {"near_documents": near}
+
+    rows = [
+        null("fintrac::aml-1", "test", ["operation/rf"]),
+        null("fintrac::aml-2", "train", ["operation/rf"]),  # rf is a test publication
+        null("fintrac::aml-83", "train", []),  # sha256 of the id is 1 mod 3
+        null("fintrac::aml-4", "train", None),
+        null("fintrac::aml-5", "train", ["operation/gone"]),
+        {"id": "fintrac::aml-6", "split": "train", "answers": ["x"]},
+    ]
+    path = tmp_path / "questions-aml.json"
+    path.write_text(json.dumps({"questions": rows}))
+    problems = null_split_problems(path, ["operation/rf"], {"operation/rf", "operation/real"})
+    assert [p.split("::")[1].split(":")[0] for p in problems] == ["aml-2", "aml-4", "aml-5"]
+
+
+def test_our_nulls_follow_the_null_split_rule():
+    from build_fintrac_corpus import AML_QUESTIONS, null_split_problems  # noqa: PLC0415
+
+    payload = json.loads(AML_QUESTIONS.read_text())
+    nulls = [q for q in payload["questions"] if not q["answers"]]
+    assert nulls and all(q["category"] == "null" and q["family"] == "null" and not q["documents"] for q in nulls)
+    known = {d for q in nulls for d in q["near_documents"]}
+    assert null_split_problems(AML_QUESTIONS, sorted(TEST_PUBLICATIONS), known) == []

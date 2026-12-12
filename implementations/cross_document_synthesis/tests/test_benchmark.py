@@ -435,6 +435,73 @@ def test_summary_reports_each_evidence_structure():
     assert report["structure:in-doc multi-hop"]["metrics"]["exact_match"] == 0.0
 
 
+# C6: null questions are scored by abstention (decision 8).
+
+
+def _null_question(qid):
+    return Question(qid, "Q?", (), (), "null", structure="null")
+
+
+def _abstain(qid):
+    return {"question_id": qid, "answer": "", "abstained": True, "retrieved_ids": ["p1"], "generation_ids": ["p1"]}
+
+
+def test_nulls_are_scored_by_abstention_beside_answerable_questions():
+    questions = [_item_question("a"), _item_question("b"), _null_question("n1"), _null_question("n2")]
+    rows = [
+        _row_for("a", "BMO"),
+        _abstain("b"),  # a false abstention
+        _abstain("n1"),  # the right call
+        {"question_id": "n2", "failure": {"type": "outage"}},  # a failure is not an abstention
+    ]
+    report = summarize(questions, rows)
+    # "overall" keeps the answerable questions only, so its answer metrics
+    # mean what they meant before nulls were loaded.
+    assert report["overall"]["questions"] == 2
+    assert report["overall"]["metrics"]["item_recall"] == 0.5
+    assert report["overall"]["abstention"] == {
+        "null_questions": 2,
+        "null_abstention_rate": 0.5,
+        "answerable_questions": 2,
+        "false_abstention_rate": 0.5,
+    }
+    assert report["null"]["metrics"] == {"abstained": 1.0, "failure": 0.5, "correct_abstention": 0.5}
+    assert set(report["structure:null"]["metrics"]) == {"abstained", "failure", "correct_abstention"}
+
+
+def test_a_null_answered_with_text_is_not_a_correct_abstention():
+    report = summarize([_item_question("a"), _null_question("n")], [_row_for("a", "BMO"), _row_for("n", "BMO")])
+    assert report["null"]["metrics"]["correct_abstention"] == 0.0
+    assert report["overall"]["abstention"]["null_abstention_rate"] == 0.0
+
+
+def test_without_nulls_the_summary_has_no_abstention_block():
+    report = summarize([_item_question("a")], [_row_for("a", "BMO")])
+    assert "abstention" not in report["overall"] and "null" not in report
+
+
+def test_a_category_may_not_mix_nulls_and_answerable_questions():
+    mixed = Question("n", "Q?", (), (), "single-doc")
+    with pytest.raises(ValueError, match="mixes null"):
+        summarize([_item_question("a"), mixed], [_row_for("a", "BMO"), _abstain("n")])
+
+
+def test_paired_comparison_adds_abstention_differences_after_the_answer_keys():
+    answerable = [_item_question(f"q{i}") for i in range(4)]
+    nulls = [_null_question(f"n{i}") for i in range(3)]
+    arm = [_row_for(f"q{i}", "BMO") for i in range(4)] + [_abstain(f"n{i}") for i in range(3)]
+    control = [_row_for(f"q{i}", "TD") for i in range(4)] + [_row_for(f"n{i}", "BMO") for i in range(3)]
+    with_nulls = paired_comparison(answerable + nulls, arm, control, samples=250)
+    without = paired_comparison(answerable, arm[:4], control[:4], samples=250)
+    assert with_nulls["differences"]["null_correct_abstention"]["mean"] == 1.0
+    assert with_nulls["differences"]["false_abstention"]["mean"] == 0.0
+    assert with_nulls["original_ids"] == 4
+    # The answer intervals draw the same samples with or without nulls.
+    assert {k: v for k, v in with_nulls["differences"].items() if k in without["differences"]} == without["differences"]
+    with pytest.raises(ValueError, match="answerable"):
+        paired_comparison(nulls, arm[4:], control[4:], samples=10)
+
+
 # V-D6: Langfuse labels single out one person's run in the shared project.
 
 
