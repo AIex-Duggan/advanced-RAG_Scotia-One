@@ -217,10 +217,10 @@ def test_truncation_report_counts_passages_over_the_window(caplog):
     assert truncation_report(object(), ["a"]) is None
 
 
-def test_hard_corpus_names_load_our_question_file():
+def test_aml_corpus_names_load_our_question_file():
     from run_benchmark import build_parser  # noqa: PLC0415
 
-    assert corpora.fintrac_question_file("fintrac-hard-train") == "questions-hard.json"
+    assert corpora.fintrac_question_file("fintrac-aml-train") == "questions-aml.json"
     assert corpora.fintrac_question_file("fintrac-test") == "questions.json"
     assert set(corpora.FINTRAC_SPLITS) <= set(build_parser()._option_string_actions["--corpus"].choices)
     for name in corpora.FINTRAC_QUESTION_FILES:

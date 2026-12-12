@@ -43,10 +43,11 @@ HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "fintrac" / "manifest.json"
 QUESTIONS = HERE / "fintrac" / "questions.json"
 ANNOTATIONS = HERE / "fintrac" / "questions-annotations.json"
-HARD_QUESTIONS = HERE / "fintrac" / "questions-hard.json"
-#: Question files, Aaron's first (decision 14).
-QUESTION_FILES = (QUESTIONS, HARD_QUESTIONS)
-HARD_PREFIX = "fintrac::h-"
+AML_QUESTIONS = HERE / "fintrac" / "questions-aml.json"
+#: Question files: the original set first (commit aeb1fd3, GitHub user ajwhiteway;
+#: decision 14), then ours, the primary eval (decision 17).
+QUESTION_FILES = (QUESTIONS, AML_QUESTIONS)
+AML_PREFIX = "fintrac::aml-"
 
 
 def _report_raw_only(slugs: list[str]) -> None:
@@ -133,9 +134,10 @@ def main() -> int:
 def _check_questions(snapshot: fintrac.Snapshot) -> int:
     """Resolve every question file, then check publications, splits, gold and answers.
 
-    Decision 14: questions.json is Aaron's and questions-hard.json is ours. Both
+    Decision 14: questions.json is the original set (commit aeb1fd3, GitHub user
+    ajwhiteway) and questions-aml.json is ours. Both
     get the same checks, ids must be unique across them, our ids start with
-    ``fintrac::h-``, and the split rule uses the test publications recorded in
+    ``fintrac::aml-``, and the split rule uses the test publications recorded in
     questions.json.
     """
     files = [path for path in QUESTION_FILES if path.exists()]
@@ -152,7 +154,7 @@ def _check_questions(snapshot: fintrac.Snapshot) -> int:
         print("  Evidence structure:", ", ".join(f"{s}={shapes[s]}" for s in fintrac.STRUCTURES))
         if path != QUESTIONS:
             problems += [
-                f"{qid}: ids in {path.name} start with {HARD_PREFIX}" for qid in ids if not qid.startswith(HARD_PREFIX)
+                f"{qid}: ids in {path.name} start with {AML_PREFIX}" for qid in ids if not qid.startswith(AML_PREFIX)
             ]
         problems += fintrac.audit_answers(path, snapshot, annotations=fintrac.annotations_in(annotations, path))
     known = {p.slug for p in snapshot.publications}

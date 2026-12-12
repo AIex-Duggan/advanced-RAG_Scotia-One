@@ -132,18 +132,20 @@ FINTRAC_SPLITS = {
     "fintrac": None,
     "fintrac-train": "train",
     "fintrac-test": "test",
-    "fintrac-hard": None,
-    "fintrac-hard-train": "train",
-    "fintrac-hard-test": "test",
+    "fintrac-aml": None,
+    "fintrac-aml-train": "train",
+    "fintrac-aml-test": "test",
 }
 FINTRAC_DIR = Path(__file__).resolve().parents[1] / "fintrac"
-#: Question files (decision 14): Aaron's set, which we never edit, and ours.
-FINTRAC_QUESTION_FILES = ("questions.json", "questions-hard.json")
+#: Question files: the original set (commit aeb1fd3, GitHub user ajwhiteway),
+#: which we never edit (decision 14), and our AML set, the primary eval
+#: (decision 17).
+FINTRAC_QUESTION_FILES = ("questions.json", "questions-aml.json")
 
 
 def fintrac_question_file(name: str) -> str:
     """Return the question file a FINTRAC corpus name loads."""
-    return "questions-hard.json" if name.startswith("fintrac-hard") else "questions.json"
+    return "questions-aml.json" if name.startswith("fintrac-aml") else "questions.json"
 
 
 def load_fintrac(

@@ -498,9 +498,9 @@ def build_parser() -> argparse.ArgumentParser:
             "fintrac",
             "fintrac-train",
             "fintrac-test",
-            "fintrac-hard",
-            "fintrac-hard-train",
-            "fintrac-hard-test",
+            "fintrac-aml",
+            "fintrac-aml-train",
+            "fintrac-aml-test",
         ),
         default="musique",
     )

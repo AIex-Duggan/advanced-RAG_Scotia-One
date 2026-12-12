@@ -25,6 +25,27 @@ retrieval must connect it to the right indicator list. For example, a client
 whose utility bills are paid in exact cash amounts and who shops at hydroponics
 stores should be matched to the illicit cannabis alert.
 
+## Our AML question set (`questions-aml.json`)
+
+A second question file, written by us and the primary eval for our
+experiments; `questions.json` above, the original set (added in commit
+`aeb1fd3` by GitHub user `ajwhiteway`), stays as it is and is run beside it
+as the secondary eval. Questions start from what an AML department reads these
+publications for (indicators, typologies, channels, geographies, and how they
+change between versions) and are asked the way an analyst would, usually
+without naming the publication. Every answerable question lists its answer
+items with aliases. Ids are `fintrac::aml-NN`; the corpus names are
+`fintrac-aml`, `fintrac-aml-train` and `fintrac-aml-test`. Same schema,
+checks and split as `questions.json`, so the two sets can be pooled. The
+target mix is in progress.
+
+Its null questions (category `null`) have no answer in the corpus. Their
+`type` says how they fail: `near-miss` (the topic is covered, the asked fact
+is not), `false-premise` (the publication asked about does not exist) or
+`out-of-scope` (no publication covers the topic). `near_documents` lists the
+publications a near-miss resembles, the ones checked by hand for the missing
+fact; it is not gold and the loader ignores it.
+
 ## Split
 
 The split holds out whole publications. Test questions use only these 9
